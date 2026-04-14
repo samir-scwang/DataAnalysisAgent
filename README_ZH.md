@@ -152,6 +152,36 @@ stop.bat
 - 后端 API：`http://localhost:8200`
 - 文件服务：`http://localhost:8100`
 
+## 测试与检查
+
+后端测试（pytest）：
+
+```bash
+cd demo/chat_v2
+uv run pytest
+```
+
+也可以通过根目录 `npm test` 触发同样的后端测试：
+
+```bash
+cd demo/chat_v2
+npm test
+```
+
+前端检查（build）：
+
+```bash
+cd demo/chat_v2/frontend
+npm run build
+```
+
+或在根目录一键执行：
+
+```bash
+cd demo/chat_v2
+npm run check:frontend
+```
+
 ## PDF 导出
 
 PDF 导出依赖：
