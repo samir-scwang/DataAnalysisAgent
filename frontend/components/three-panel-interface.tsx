@@ -7,10 +7,10 @@ import {
   oneDark,
   oneLight,
 } from "react-syntax-highlighter/dist/esm/styles/prism";
-import Editor from "@monaco-editor/react";
+import type { EditorProps } from "@monaco-editor/react";
 import { useState, useRef, useEffect, useCallback, useMemo, memo } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { configureMonaco } from "@/lib/monaco-config";
+import dynamic from "next/dynamic";
 import { AuthDialog } from "@/components/auth-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -115,6 +115,18 @@ import {
   DEFAULT_SYSTEM_PROMPT,
   type UILanguage,
 } from "@/lib/prompt-presets";
+
+const MonacoEditor = dynamic(() => import("@/components/monaco-editor-lazy"), {
+  ssr: false,
+  loading: () => (
+    <div className="flex items-center justify-center h-full">
+      <div className="flex items-center gap-2 text-muted-foreground">
+        <div className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+        <span className="text-sm">Loading editor...</span>
+      </div>
+    </div>
+  ),
+}) as unknown as React.ComponentType<EditorProps>;
 
 interface Message {
   id: string;
@@ -802,8 +814,6 @@ export function ThreePanelInterface() {
   useEffect(() => {
     setMounted(true);
     if (typeof window !== "undefined") {
-      // 配置 Monaco Editor
-      configureMonaco();
       const savedTheme = localStorage.getItem("theme");
       const shouldBeDark = savedTheme === "dark";
       setIsDarkMode(shouldBeDark);
@@ -878,6 +888,16 @@ export function ThreePanelInterface() {
         DATA_ANALYSIS_PROMPT_PRESETS.some((item) => item.id === savedPresetId)
       ) {
         setSelectedPresetId(savedPresetId);
+      }
+
+      const warm = () => {
+        void import("@/components/monaco-editor-lazy");
+      };
+      // 尽量在空闲时预热 Monaco，避免首次打开编辑器卡顿
+      if ("requestIdleCallback" in window) {
+        (window as any).requestIdleCallback(warm, { timeout: 1500 });
+      } else {
+        window.setTimeout(warm, 1200);
       }
     }
   }, []);
@@ -4536,7 +4556,7 @@ export function ThreePanelInterface() {
             return (
               <div className="h-48 overflow-hidden p-2">
                 <div className="h-full min-h-0 border border-gray-200 dark:border-gray-800 rounded-lg overflow-hidden">
-                  <Editor
+                  <MonacoEditor
                     height="100%"
                     defaultLanguage="json"
                     language="json"
@@ -4567,7 +4587,7 @@ export function ThreePanelInterface() {
           <div className="h-full min-h-0 p-2">
             <div className="h-full min-h-0 border border-gray-200 dark:border-gray-800 rounded-lg overflow-hidden">
               <div className="h-full min-h-0">
-                <Editor
+                <MonacoEditor
                   height="100%"
                   defaultLanguage={previewLanguage}
                   language={previewLanguage}
@@ -7045,7 +7065,7 @@ export function ThreePanelInterface() {
                   )}
                 </div>
                 <div className="flex-1 min-h-0">
-                  <Editor
+                  <MonacoEditor
                     height="100%"
                     defaultLanguage="python"
                     value={codeEditorContent}
