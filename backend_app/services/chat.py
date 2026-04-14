@@ -248,6 +248,12 @@ def _iter_local_stream(
         messages=conversation,
         temperature=runtime_config.temperature,
         stream=True,
+        timeout=httpx.Timeout(
+            connect=settings.model_connect_timeout_sec,
+            read=None,
+            write=settings.model_write_timeout_sec,
+            pool=settings.model_connect_timeout_sec,
+        ),
         extra_body={
             "add_generation_prompt": False,
             "stop_token_ids": [151676, 151645],
@@ -282,7 +288,14 @@ def _iter_heywhale_stream(
     if runtime_config.api_base.rstrip("/") == HEYWHALE_API_BASE.rstrip("/"):
         request_urls.append(HEYWHALE_BACKUP_CHAT_COMPLETIONS_URL)
 
-    with httpx.Client(timeout=None) as http_client:
+    with httpx.Client(
+        timeout=httpx.Timeout(
+            connect=settings.model_connect_timeout_sec,
+            read=None,
+            write=settings.model_write_timeout_sec,
+            pool=settings.model_connect_timeout_sec,
+        )
+    ) as http_client:
         for idx, request_url in enumerate(request_urls):
             has_stream_output = False
             try:
@@ -338,7 +351,14 @@ def _iter_custom_stream(
     if runtime_config.api_key:
         headers["Authorization"] = f"Bearer {runtime_config.api_key}"
 
-    with httpx.Client(timeout=None) as http_client:
+    with httpx.Client(
+        timeout=httpx.Timeout(
+            connect=settings.model_connect_timeout_sec,
+            read=None,
+            write=settings.model_write_timeout_sec,
+            pool=settings.model_connect_timeout_sec,
+        )
+    ) as http_client:
         with http_client.stream(
             "POST",
             f"{runtime_config.api_base.rstrip('/')}/chat/completions",

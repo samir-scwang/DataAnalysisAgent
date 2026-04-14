@@ -737,20 +737,30 @@ async def _save_uploads(
 
 async def upload_files_to_workspace(session_id: str, files: Iterable[UploadFile]) -> dict:
     workspace_root = resolve_workspace_root(session_id)
-    saved, rejected = await _save_uploads(workspace_root, workspace_root, files)
-    return {
-        "message": f"Successfully uploaded {len(saved)} files",
-        "files": saved,
-        "rejected": rejected,
-    }
+    try:
+        saved, rejected = await _save_uploads(workspace_root, workspace_root, files)
+        return {
+            "message": f"Successfully uploaded {len(saved)} files",
+            "files": saved,
+            "rejected": rejected,
+        }
+    except Exception as exc:
+        from ..errors import map_exception
+
+        raise map_exception(exc, surface="upload", session_id=session_id) from exc
 
 
 async def upload_files_to_dir(session_id: str, directory: str, files: Iterable[UploadFile]) -> dict:
     workspace_root = resolve_workspace_root(session_id)
     target_dir = resolve_workspace_path(session_id, directory)
     target_dir.mkdir(parents=True, exist_ok=True)
-    saved, rejected = await _save_uploads(workspace_root, target_dir, files)
-    return {"message": f"uploaded {len(saved)}", "files": saved, "rejected": rejected}
+    try:
+        saved, rejected = await _save_uploads(workspace_root, target_dir, files)
+        return {"message": f"uploaded {len(saved)}", "files": saved, "rejected": rejected}
+    except Exception as exc:
+        from ..errors import map_exception
+
+        raise map_exception(exc, surface="upload", session_id=session_id) from exc
 
 
 def clear_workspace(session_id: str) -> dict:

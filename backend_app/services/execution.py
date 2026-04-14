@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .docker_executor import ensure_execution_backend_ready, execute_python_in_docker
 from .workspace import build_download_url, register_generated_paths, uniquify_path
+from ..errors import AppError, map_exception
 from ..settings import IMAGE_EXTENSIONS, settings
 
 
@@ -50,9 +51,16 @@ def execute_code_safe(
         )
         return (completed.stdout or "") + (completed.stderr or "")
     except subprocess.TimeoutExpired:
-        return f"[Timeout]: execution exceeded {timeout_sec} seconds"
+        raise AppError(
+            code="EXECUTION_TIMEOUT",
+            message="代码执行超时。",
+            hint=f"本次超时阈值为 {timeout_sec} 秒；请缩短代码运行时间或增大 `DEEPANALYZE_EXECUTION_TIMEOUT_SEC` 后重试。",
+            status_code=504,
+            retryable=True,
+            details={"session_id": session_id, "timeout_sec": timeout_sec},
+        )
     except Exception as exc:
-        return f"[Error]: {exc}"
+        raise map_exception(exc, surface="executor", session_id=session_id) from exc
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:

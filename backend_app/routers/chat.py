@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import logging
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
+from ..errors import format_user_stream_error, map_exception
 from ..services.chat import bot_stream, build_chat_runtime_config, request_stop
 from ..services.execution import execute_code_safe
 from ..services.workspace import get_session_workspace
@@ -23,24 +24,16 @@ def _model_target_description(runtime_config) -> str:
     return runtime_config.api_base or settings.api_base
 
 
-def _format_stream_error(exc: Exception, runtime_config) -> str:
-    detail = str(exc).strip() or exc.__class__.__name__
+def _format_stream_error(exc: Exception, runtime_config, *, session_id: str) -> str:
     target = _model_target_description(runtime_config)
-    if runtime_config.provider == "local":
-        return (
-            "\n<Answer>\n"
-            "Model service request failed. Please make sure the local "
-            "DeepAnalyze/OpenAI-compatible service is running and that "
-            f"DEEPANALYZE_API_BASE points to the correct address. Current target: {target}. "
-            f"Original error: {detail}"
-            "\n</Answer>\n"
-        )
-    return (
-        "\n<Answer>\n"
-        f"Model provider request failed. Provider: {runtime_config.provider}. "
-        f"Target: {target}. Original error: {detail}"
-        "\n</Answer>\n"
+    err = map_exception(
+        exc,
+        surface="chat",
+        session_id=session_id,
+        provider=getattr(runtime_config, "provider", None),
+        target=target,
     )
+    return format_user_stream_error(err)
 
 
 @router.post("/execute")
@@ -64,15 +57,26 @@ async def execute_code_api(request: dict):
             "message": "Code executed successfully",
         }
     except Exception as exc:
+        err = map_exception(
+            exc,
+            surface="executor",
+            session_id=session_id,
+        )
         return {
             "success": False,
-            "result": f"Error: {exc}",
+            "result": f"[{err.code}] {err.message}",
             "message": "Code execution failed",
+            "error": {
+                "code": err.code,
+                "message": err.message,
+                "hint": err.hint,
+                "retryable": err.retryable,
+            },
         }
 
 
 @router.post("/chat/completions")
-async def chat(body: dict = Body(...)):
+async def chat(request: Request, body: dict = Body(...)):
     messages = body.get("messages", [])
     workspace = body.get("workspace", [])
     session_id = body.get("session_id", "default")
@@ -80,6 +84,8 @@ async def chat(body: dict = Body(...)):
         runtime_config = build_chat_runtime_config(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    request_id = getattr(request.state, "request_id", None)
 
     def generate():
         try:
@@ -100,6 +106,16 @@ async def chat(body: dict = Body(...)):
                 yield json.dumps(chunk) + "\n"
         except Exception as exc:
             logger.exception("chat stream failed")
+            target = _model_target_description(runtime_config)
+            err = map_exception(
+                exc,
+                surface="chat",
+                session_id=session_id,
+                provider=getattr(runtime_config, "provider", None),
+                target=target,
+            )
+            if request_id:
+                err = err.with_details(request_id=request_id)
             error_chunk = {
                 "id": "chatcmpl-stream",
                 "object": "chat.completion.chunk",
@@ -108,7 +124,7 @@ async def chat(body: dict = Body(...)):
                 "choices": [
                     {
                         "index": 0,
-                        "delta": {"content": _format_stream_error(exc, runtime_config)},
+                        "delta": {"content": format_user_stream_error(err)},
                         "finish_reason": None,
                     }
                 ],

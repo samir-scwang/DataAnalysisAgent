@@ -100,6 +100,8 @@ class Settings:
     backend_port: int = _get_int_env("DEEPANALYZE_BACKEND_PORT", 8200)
     execution_mode: str = os.getenv("DEEPANALYZE_EXECUTION_MODE", "local")
     execution_timeout_sec: int = _get_int_env("DEEPANALYZE_EXECUTION_TIMEOUT_SEC", 120)
+    model_connect_timeout_sec: int = _get_int_env("DEEPANALYZE_MODEL_CONNECT_TIMEOUT_SEC", 10)
+    model_write_timeout_sec: int = _get_int_env("DEEPANALYZE_MODEL_WRITE_TIMEOUT_SEC", 30)
     docker_image: str = os.getenv("DEEPANALYZE_DOCKER_IMAGE", "python:3.11-slim")
     docker_container_name: str = os.getenv(
         "DEEPANALYZE_DOCKER_CONTAINER_NAME",

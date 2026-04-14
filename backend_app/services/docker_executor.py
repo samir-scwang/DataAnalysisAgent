@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from ..errors import AppError, map_exception
 from ..settings import settings
 
 
@@ -33,15 +34,22 @@ def _run_docker_command(
     check: bool = True,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["docker", *args],
-        check=check,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+    try:
+        return subprocess.run(
+            ["docker", *args],
+            check=check,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except Exception as exc:
+        raise map_exception(
+            exc,
+            surface="executor",
+            docker_image=settings.docker_image,
+        ) from exc
 
 
 def _workspace_root() -> Path:
@@ -166,9 +174,17 @@ def ensure_execution_backend_ready(session_id: str | None = None) -> None:
             return
 
         if not _image_exists(settings.docker_image):
-            raise RuntimeError(
-                "Docker image not found. Build it first with "
-                "`docker build -t deepanalyze-chat-exec:latest -f Dockerfile.exec .`"
+            raise AppError(
+                code="DOCKER_IMAGE_MISSING",
+                message="执行器不可用：Docker 镜像不存在。",
+                hint=(
+                    f"当前镜像：`{settings.docker_image}`。"
+                    "请先拉取镜像（`docker pull ...`）或构建项目执行镜像（`docker build -t ... -f Dockerfile.exec .`），"
+                    "然后重试。"
+                ),
+                status_code=503,
+                retryable=False,
+                details={"docker_image": settings.docker_image, "session_id": session_id},
             )
 
         _run_docker_command(
@@ -252,13 +268,25 @@ def execute_python_in_docker(
             )
         return (completed.stdout or "") + (completed.stderr or "")
     except subprocess.TimeoutExpired:
-        return f"[Timeout]: execution exceeded {timeout_sec} seconds"
+        raise AppError(
+            code="EXECUTION_TIMEOUT",
+            message="代码执行超时。",
+            hint=f"本次超时阈值为 {timeout_sec} 秒；请缩短代码运行时间或增大 `DEEPANALYZE_EXECUTION_TIMEOUT_SEC` 后重试。",
+            status_code=504,
+            retryable=True,
+            details={"session_id": session_id, "timeout_sec": timeout_sec},
+        )
     except subprocess.CalledProcessError as exc:
-        stdout = (exc.stdout or "").strip()
-        stderr = (exc.stderr or "").strip()
-        details = "\n".join(part for part in [stdout, stderr] if part).strip()
-        if details:
-            return f"[Error]: docker exec failed\n{details}"
-        return f"[Error]: docker exec failed with exit code {exc.returncode}"
+        raise map_exception(
+            exc,
+            surface="executor",
+            session_id=session_id,
+            docker_image=settings.docker_image,
+        ) from exc
     except Exception as exc:
-        return f"[Error]: {exc}"
+        raise map_exception(
+            exc,
+            surface="executor",
+            session_id=session_id,
+            docker_image=settings.docker_image,
+        ) from exc
