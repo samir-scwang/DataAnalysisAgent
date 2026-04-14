@@ -16,11 +16,12 @@ from .routers.workspace import router as workspace_router
 from .services.auth_rate_limit import close_auth_rate_limit_redis
 from .services.docker_executor import ensure_execution_backend_ready, shutdown_execution_backend
 from .services.session_store import close_redis
-from .settings import settings
+from .settings import settings, validate_runtime_settings
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    validate_runtime_settings(settings)
     ensure_execution_backend_ready()
     try:
         yield

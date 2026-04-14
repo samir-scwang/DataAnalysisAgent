@@ -5,6 +5,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sqlalchemy.engine.url import make_url
+
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -86,6 +88,7 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 
 @dataclass(frozen=True)
 class Settings:
+    deployment: str = os.getenv("DEEPANALYZE_DEPLOYMENT", "development").strip().lower()
     api_base: str = os.getenv("DEEPANALYZE_API_BASE", "http://localhost:8000/v1")
     model_path: str = os.getenv("DEEPANALYZE_MODEL_PATH", "DeepAnalyze-8B")
     custom_api_base: str = os.getenv("DEEPANALYZE_CUSTOM_API_BASE", "").strip()
@@ -165,3 +168,34 @@ class Settings:
 
 
 settings = Settings()
+
+
+def validate_runtime_settings(active: Settings) -> None:
+    deployment = (active.deployment or "").strip().lower()
+    if deployment not in {"development", "production"}:
+        raise RuntimeError(
+            "Invalid DEEPANALYZE_DEPLOYMENT. Expected 'development' or 'production'."
+        )
+
+    if deployment != "production":
+        return
+
+    if active.auth_enabled:
+        try:
+            url = make_url(active.mysql_url)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("Invalid DEEPANALYZE_MYSQL_URL") from exc
+
+        username = (url.username or "").strip()
+        password = (url.password or "").strip()
+        if username == "deepanalyze" and password == "deepanalyze":
+            raise RuntimeError(
+                "In production, default database credentials are not allowed. "
+                "Please change DEEPANALYZE_MYSQL_URL."
+            )
+
+    jwt_secret = (active.jwt_secret or "").strip()
+    if not jwt_secret or jwt_secret == "replace-with-at-least-32-random-characters":
+        raise RuntimeError(
+            "In production, DEEPANALYZE_JWT_SECRET must be set to a strong random value."
+        )
