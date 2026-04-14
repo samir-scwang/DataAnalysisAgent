@@ -65,6 +65,20 @@ cd demo/chat_v2
 Copy-Item .env.example .env
 ```
 
+重要说明：
+
+- 请勿在真实部署中保留示例占位密钥/口令。
+- 生产环境请设置：
+
+```env
+DEEPANALYZE_DEPLOYMENT=production
+```
+
+当处于 production 模式时，后端会在启动时拒绝以下不安全配置：
+
+- `DEEPANALYZE_JWT_SECRET` 缺失或仍为示例占位值
+- `DEEPANALYZE_MYSQL_URL` 仍使用示例默认账号口令
+
 ## 后端环境
 
 后端现在固定使用项目内由 `uv` 管理的 `.venv`。

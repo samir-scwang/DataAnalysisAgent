@@ -81,6 +81,20 @@ cd demo/chat_v2
 Copy-Item .env.example .env
 ```
 
+Important:
+
+- Never keep the sample placeholder secrets for real deployments.
+- For production deployments, set:
+
+```env
+DEEPANALYZE_DEPLOYMENT=production
+```
+
+In production mode, the backend will refuse to start if:
+
+- `DEEPANALYZE_JWT_SECRET` is missing or still the sample placeholder
+- `DEEPANALYZE_MYSQL_URL` still uses the sample default credentials
+
 ## Backend Environment
 
 The backend now uses a project-local `.venv` managed by `uv`.
