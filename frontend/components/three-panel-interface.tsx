@@ -496,6 +496,7 @@ const CodeBlockView = memo(function CodeBlockView({
 
 type ChatMessageItemProps = {
   message: Message;
+  content: string;
   messageIndex: number;
   isStreaming: boolean;
   renderAssistant: (content: string, messageIndex?: number) => React.ReactNode;
@@ -505,6 +506,7 @@ type ChatMessageItemProps = {
 const ChatMessageItem = memo(
   function ChatMessageItem({
     message,
+    content,
     messageIndex,
     isStreaming,
     renderAssistant,
@@ -522,7 +524,7 @@ const ChatMessageItem = memo(
           <div className="flex items-start justify-end gap-2">
             <div className="max-w-[80%] bg-black text-white dark:bg-white dark:text-black rounded-lg px-4 py-3 message-bubble message-appear">
               <div className="text-sm break-words whitespace-pre-wrap">
-                {message.content}
+                {content}
               </div>
             </div>
             <Avatar>
@@ -544,9 +546,9 @@ const ChatMessageItem = memo(
               </div>
               <div className="space-y-4 min-w-0">
                 {isStreaming ? (
-                  renderAssistantStreaming(message.content, messageIndex)
+                  renderAssistantStreaming(content, messageIndex)
                 ) : (
-                  renderAssistant(message.content, messageIndex)
+                  renderAssistant(content, messageIndex)
                 )}
               </div>
             </div>
@@ -558,6 +560,7 @@ const ChatMessageItem = memo(
   (prev, next) => {
     return (
       prev.message === next.message &&
+      prev.content === next.content &&
       prev.messageIndex === next.messageIndex &&
       prev.isStreaming === next.isStreaming &&
       prev.renderAssistant === next.renderAssistant &&
@@ -1218,6 +1221,7 @@ export function ThreePanelInterface() {
   // const aiUpdateTimerRef = useRef<number | null>(null); // Removed in favor of RAF
   const aiPendingContentRef = useRef<string>("");
   const aiDisplayedContentRef = useRef<string>("");
+  const lastStreamingUiUpdateAtRef = useRef(0);
   const streamRafRef = useRef<number | null>(null);
   const streamAbortControllerRef = useRef<AbortController | null>(null);
   const workspaceFilesAbortRef = useRef<AbortController | null>(null);
@@ -1231,6 +1235,7 @@ export function ThreePanelInterface() {
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(
     null
   );
+  const [streamingDraft, setStreamingDraft] = useState("");
   // const [clearChatOpen, setClearChatOpen] = useState(false); // Removed redundant state
 
   // 节流滚动到底部
@@ -1246,6 +1251,13 @@ export function ThreePanelInterface() {
   useEffect(() => {
     collapsedSectionsRef.current = collapsedSections;
   }, [collapsedSections]);
+
+  useEffect(() => {
+    if (!streamingMessageId) {
+      setStreamingDraft("");
+      lastStreamingUiUpdateAtRef.current = 0;
+    }
+  }, [streamingMessageId]);
 
   const scrollToBottom = useCallback((force: boolean = false) => {
     const now = Date.now();
@@ -1289,13 +1301,16 @@ export function ThreePanelInterface() {
     }, 100);
   }, [isTyping]);
 
-  // 监听消息变化
   useEffect(() => {
-    if (stickToBottomRef.current) {
-      // 流式输出时(streamingMessageId存在)强制滚动，消除滞后
-      scrollToBottom(!!streamingMessageId);
-    }
-  }, [messages, scrollToBottom, streamingMessageId]);
+    if (!stickToBottomRef.current) return;
+    scrollToBottom(!!streamingMessageId);
+  }, [messages.length, scrollToBottom, streamingMessageId]);
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    if (!streamingMessageId) return;
+    scrollToBottom(true);
+  }, [scrollToBottom, streamingDraft, streamingMessageId]);
 
   // 聊天消息本地缓存：加载与保存
   const saveChatTimerRef = useRef<number | null>(null);
@@ -4939,6 +4954,11 @@ export function ThreePanelInterface() {
         <ChatMessageItem
           key={message.id}
           message={message}
+          content={
+            message.sender === "ai" && message.id === streamingMessageId
+              ? streamingDraft
+              : message.content
+          }
           messageIndex={msgIdx}
           isStreaming={message.sender === "ai" && message.id === streamingMessageId}
           renderAssistant={renderMessageWithSections}
@@ -4949,6 +4969,7 @@ export function ThreePanelInterface() {
       messages,
       renderMessageWithSections,
       renderMessageWithSectionsStreaming,
+      streamingDraft,
       streamingMessageId,
     ]
   );
@@ -5346,6 +5367,7 @@ export function ThreePanelInterface() {
       // 预先插入 AI 消息占位
       const aiMsgId = `${Date.now()}-${Math.random()}`;
       setStreamingMessageId(aiMsgId);
+      setStreamingDraft("");
       setMessages((prev) => [
         ...prev,
         {
@@ -5367,29 +5389,6 @@ export function ThreePanelInterface() {
       // [修改] 用于在本地累积完整的消息内容
       let accumulatedMessage = "";
 
-      // 更新 UI 的辅助函数
-      const flushAiMessage = (visibleText: string) => {
-        setMessages((prev) => {
-          const next = [...prev];
-          const idx = next.findIndex((m) => m.id === aiMsgId);
-          if (idx >= 0) {
-            next[idx] = { ...next[idx], content: visibleText };
-          }
-          return next;
-        });
-
-        if (visibleText.includes("<File>")) {
-          if (fileRefreshTimerRef.current) {
-            window.clearTimeout(fileRefreshTimerRef.current);
-          }
-          fileRefreshTimerRef.current = window.setTimeout(async () => {
-            await loadWorkspaceTree();
-            await loadWorkspaceFiles();
-            fileRefreshTimerRef.current = null;
-          }, 300);
-        }
-      };
-
       // 启动平滑动画循环
       const loop = () => {
         const pending = aiPendingContentRef.current;
@@ -5400,7 +5399,6 @@ export function ThreePanelInterface() {
           // 若 pending 比 displayed 短（理论不应发生），或差异极小，则直接同步
           if (diff < 0) {
             aiDisplayedContentRef.current = pending;
-            flushAiMessage(pending);
           } else {
             // 自适应速度：
             // 如果落后很多（网络卡顿后突然涌入），则步进大一些以快速追赶
@@ -5411,11 +5409,31 @@ export function ThreePanelInterface() {
 
             const next = pending.slice(0, displayed.length + step);
             aiDisplayedContentRef.current = next;
-            flushAiMessage(next);
-
-
           }
         }
+
+        const now = performance.now();
+        // 限制 UI 更新频率，避免长会话频繁 setState 触发整棵树的协调开销
+        if (
+          now - lastStreamingUiUpdateAtRef.current >= 50 ||
+          aiDisplayedContentRef.current === aiPendingContentRef.current
+        ) {
+          const next = aiDisplayedContentRef.current;
+          lastStreamingUiUpdateAtRef.current = now;
+          setStreamingDraft(next);
+
+          if (next.includes("<File>")) {
+            if (fileRefreshTimerRef.current) {
+              window.clearTimeout(fileRefreshTimerRef.current);
+            }
+            fileRefreshTimerRef.current = window.setTimeout(async () => {
+              await loadWorkspaceTree();
+              await loadWorkspaceFiles();
+              fileRefreshTimerRef.current = null;
+            }, 300);
+          }
+        }
+
         streamRafRef.current = requestAnimationFrame(loop);
       };
       streamRafRef.current = requestAnimationFrame(loop);
@@ -5468,8 +5486,17 @@ export function ThreePanelInterface() {
         cancelAnimationFrame(streamRafRef.current);
         streamRafRef.current = null;
       }
-      // 强制同步最后状态
-      flushAiMessage(accumulatedMessage);
+
+      // 将最终内容一次性写入消息列表（避免流式阶段每帧 setMessages）
+      setMessages((prev) => {
+        const next = [...prev];
+        const idx = next.findIndex((m) => m.id === aiMsgId);
+        if (idx >= 0 && next[idx].content !== accumulatedMessage) {
+          next[idx] = { ...next[idx], content: accumulatedMessage };
+        }
+        return next;
+      });
+      setStreamingDraft(accumulatedMessage);
       autoCollapseForContent(accumulatedMessage, aiMessageIndex);
 
       // 结束后刷新一次文件列表确保无遗漏
