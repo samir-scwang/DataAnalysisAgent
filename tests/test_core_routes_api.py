@@ -144,7 +144,7 @@ async def test_chat_completions_stream_success(
 ):
     import backend_app.routers.chat as chat_router
 
-    def _fake_bot_stream(messages, workspace, session_id="default", runtime_config=None):
+    def _fake_bot_stream(messages, workspace, session_id="default", runtime_config=None, **kwargs):
         yield "<Answer>\n"
         yield "hello"
         yield "\n</Answer>\n"
@@ -195,7 +195,7 @@ async def test_chat_completions_stream_emits_error_chunk_on_failure(
 ):
     import backend_app.routers.chat as chat_router
 
-    def _failing_bot_stream(messages, workspace, session_id="default", runtime_config=None):
+    def _failing_bot_stream(messages, workspace, session_id="default", runtime_config=None, **kwargs):
         raise RuntimeError("boom")
         yield "unreachable"
 

@@ -40,7 +40,9 @@ def _format_stream_error(exc: Exception, runtime_config, *, session_id: str) -> 
 async def execute_code_api(request: dict):
     code = request.get("code", "")
     session_id = request.get("session_id", "default")
-    workspace_dir = get_session_workspace(session_id)
+    workspace_id = request.get("workspace_id")
+    user_id = request.get("user_id")
+    workspace_dir = get_session_workspace(str(workspace_id or session_id))
 
     if not code:
         return {
@@ -50,7 +52,14 @@ async def execute_code_api(request: dict):
         }
 
     try:
-        result = await run_in_threadpool(execute_code_safe, code, workspace_dir, session_id)
+        result = await run_in_threadpool(
+            execute_code_safe,
+            code,
+            workspace_dir,
+            session_id,
+            workspace_id=workspace_id,
+            user_id=user_id,
+        )
         return {
             "success": True,
             "result": result,
@@ -80,6 +89,8 @@ async def chat(request: Request, body: dict = Body(...)):
     messages = body.get("messages", [])
     workspace = body.get("workspace", [])
     session_id = body.get("session_id", "default")
+    workspace_id = body.get("workspace_id")
+    user_id = body.get("user_id")
     try:
         runtime_config = build_chat_runtime_config(body)
     except ValueError as exc:
@@ -89,7 +100,14 @@ async def chat(request: Request, body: dict = Body(...)):
 
     def generate():
         try:
-            for delta_content in bot_stream(messages, workspace, session_id, runtime_config):
+            for delta_content in bot_stream(
+                messages,
+                workspace,
+                session_id,
+                runtime_config,
+                workspace_id=workspace_id,
+                user_id=user_id,
+            ):
                 chunk = {
                     "id": "chatcmpl-stream",
                     "object": "chat.completion.chunk",

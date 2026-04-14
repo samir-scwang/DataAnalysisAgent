@@ -8,7 +8,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from backend_app.db import Base, get_database_url
-from backend_app.models import User  # noqa: F401
+from backend_app.models import CommandEvent, SessionMeta, User, Workspace  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

@@ -75,7 +75,10 @@ async def get_db_session() -> AsyncIterator[AsyncSession]:
 
 
 async def init_models() -> None:
-    from .models import user as _  # noqa: F401
+    from .models import command_event as _command_event  # noqa: F401
+    from .models import session_meta as _session_meta  # noqa: F401
+    from .models import user as _user  # noqa: F401
+    from .models import workspace as _workspace  # noqa: F401
 
     engine = get_engine()
     async with engine.begin() as connection:

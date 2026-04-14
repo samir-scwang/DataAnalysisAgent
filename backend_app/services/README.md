@@ -15,7 +15,15 @@ The goal of this README is to help a new contributor answer: **“I want to chan
 - **Code execution (local vs docker) + artifacts**
   - `execution.py`
     - `execute_code_safe(...)`: the single entry for running Python code
+    - `persist_step_script(...)`: writes each execution step as a runnable script under `generated/`
     - `collect_artifact_paths(...)` + `build_file_block(...)`: determines generated artifacts and returns `<File>` block pointing at downloadable URLs
+  - `sandbox_env.py`
+    - Resolves the workspace-local `.sandbox/venv`
+    - Builds sanitized subprocess environments
+    - Provides workspace env mutation locks for future `pip install` / env updates
+  - `command_history.py`
+    - Append-only structured command/event helpers (`command_started`, `command_finished`, `script_generated`, etc.)
+    - Session-scoped command history loading from workspace metadata
   - `docker_executor.py`
     - Docker execution backend (image/container lifecycle, running python inside container)
 
@@ -68,6 +76,8 @@ Start in `execution.py`:
 
 - Main entry: `execute_code_safe(...)`.
 - Docker fork: `settings.use_docker_execution` toggles `docker_executor.py` path.
+- Workspace-local python/env resolution: `sandbox_env.py`
+- Structured command event log: `command_history.py`
 
 If you need different runtime dependencies or container behavior, the extension point is `docker_executor.py` (image name, volumes, execution command, etc.).
 

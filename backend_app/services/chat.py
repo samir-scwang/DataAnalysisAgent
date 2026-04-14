@@ -436,7 +436,7 @@ def _strip_structured_markup(content: str) -> str:
 def _save_answer_markdown_report(
     content: str,
     workspace_dir: str,
-    session_id: str,
+    artifact_scope_id: str,
 ) -> Path | None:
     answer_content = _extract_answer_content(content)
     if not answer_content:
@@ -451,7 +451,7 @@ def _save_answer_markdown_report(
     report_path.write_text(answer_content.rstrip() + "\n", encoding="utf-8")
 
     rel_path = report_path.relative_to(workspace_root).as_posix()
-    register_generated_paths(session_id, [rel_path])
+    register_generated_paths(artifact_scope_id, [rel_path])
     return report_path
 
 
@@ -460,13 +460,17 @@ def bot_stream(
     workspace: list[str],
     session_id: str = "default",
     runtime_config: ChatRuntimeConfig | None = None,
+    *,
+    workspace_id: str | None = None,
+    user_id: str | None = None,
 ):
     runtime_config = runtime_config or ChatRuntimeConfig()
     stop_event = _get_or_create_stop_event(session_id)
     stop_event.clear()
     conversation = deepcopy(messages or [])
     workspace_paths = list(workspace or [])
-    workspace_dir = get_session_workspace(session_id)
+    workspace_scope_id = workspace_id or session_id
+    workspace_dir = get_session_workspace(workspace_scope_id)
     generated_dir = str(Path(workspace_dir) / "generated")
     Path(generated_dir).mkdir(parents=True, exist_ok=True)
 
@@ -532,13 +536,13 @@ def bot_stream(
                             report_path = _save_answer_markdown_report(
                                 cur_res,
                                 workspace_dir,
-                                session_id,
+                                workspace_scope_id,
                             )
                             if report_path is not None:
                                 file_block = build_file_block(
                                     [report_path],
                                     workspace_dir,
-                                    session_id,
+                                    workspace_scope_id,
                                 )
                                 if file_block:
                                     cur_res += file_block
@@ -568,13 +572,13 @@ def bot_stream(
                         report_path = _save_answer_markdown_report(
                             cur_res,
                             workspace_dir,
-                            session_id,
+                            workspace_scope_id,
                         )
                         if report_path is not None:
                             file_block = build_file_block(
                                 [report_path],
                                 workspace_dir,
-                                session_id,
+                                workspace_scope_id,
                             )
                             if file_block:
                                 cur_res += file_block
@@ -607,7 +611,13 @@ def bot_stream(
                 continue
 
             before_state = snapshot_workspace_files(workspace_dir)
-            exe_output = execute_code_safe(code_str, workspace_dir, session_id)
+            exe_output = execute_code_safe(
+                code_str,
+                workspace_dir,
+                session_id,
+                workspace_id=workspace_scope_id if workspace_id else None,
+                user_id=user_id,
+            )
             if stop_event.is_set():
                 break
             after_state = snapshot_workspace_files(workspace_dir)
@@ -615,11 +625,11 @@ def bot_stream(
                 before_state,
                 after_state,
                 generated_dir,
-                session_id,
+                workspace_scope_id,
             )
 
             exe_str = f"\n<Execute>\n```\n{exe_output}\n```\n</Execute>\n"
-            file_block = build_file_block(artifact_paths, workspace_dir, session_id)
+            file_block = build_file_block(artifact_paths, workspace_dir, workspace_scope_id)
             yield exe_str + file_block
 
             conversation.append(

@@ -38,8 +38,24 @@ import {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { API_URLS, API_CONFIG, buildApiUrlWithParams } from "@/lib/config";
+import { consumeFreshLoginChatBootstrap } from "@/lib/auth";
 import { apiFetch } from "@/lib/api-client";
 import { useAuth } from "@/hooks/use-auth";
+import { useWorkspaces } from "@/hooks/use-workspaces";
+import { useCommandHistory } from "@/hooks/use-command-history";
+import {
+  buildScopedWorkspaceUrl as buildScopedWorkspaceUrlFromLib,
+  createSessionForWorkspace,
+  deleteSessionForWorkspace,
+  getSessionDetailForWorkspace,
+  isLegacyWorkspaceId,
+  listSessionsForWorkspace,
+  renameSessionForWorkspace,
+  saveSessionMessagesForWorkspace,
+  withWorkspaceScopeParams,
+} from "@/lib/workspaces";
+import { WorkspaceSwitcher } from "@/components/workspace-switcher";
+import { CommandHistoryTimeline } from "@/components/command-history-timeline";
 import {
   Dialog,
   DialogContent,
@@ -139,6 +155,7 @@ interface Message {
 
 interface SessionSummary {
   id: string;
+  workspace_id?: string;
   name: string;
   created_at: string;
   updated_at: string;
@@ -782,6 +799,17 @@ const StreamingSectionViewport = memo(function StreamingSectionViewport({
 export function ThreePanelInterface() {
   const { toast } = useToast();
   const auth = useAuth();
+  const {
+    workspaces,
+    selectedWorkspace,
+    selectedWorkspaceId,
+    selectWorkspace,
+    createWorkspace,
+    refreshWorkspaces,
+    loading: workspacesLoading,
+    mode: workspaceMode,
+    canCreateWorkspaces,
+  } = useWorkspaces(auth.user?.user_id);
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -807,6 +835,10 @@ export function ThreePanelInterface() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [sessionMessagesLoaded, setSessionMessagesLoaded] = useState(false);
+  const currentSessionStorageKey = useMemo(
+    () => `${CURRENT_SESSION_STORAGE_KEY}.${selectedWorkspaceId || "legacy-default"}`,
+    [selectedWorkspaceId]
+  );
 
   // 步骤导航相关状态
   const [activeSection, setActiveSection] = useState<string>("");
@@ -1249,7 +1281,15 @@ export function ThreePanelInterface() {
   const lastWorkspaceFilesErrorRef = useRef("");
   const isTypingRef = useRef(false);
   const toastRef = useRef(toast);
-  const sessionsBootstrappedRef = useRef(false);
+  const sessionIdRef = useRef<string>("");
+  const sessionMessagesLoadedRef = useRef(false);
+  const sessionBootstrapPromiseRef = useRef<Promise<string> | null>(null);
+  const hydratedSessionIdRef = useRef<string | null>(null);
+  const hadPersistedSessionIdRef = useRef(false);
+  const messagesRef = useRef<Message[]>([]);
+  const chatComposerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  /** 用户在本会话发送过消息后，下一次持久化成功时将会话排到列表最前 */
+  const reorderSessionOnNextPersistRef = useRef(false);
   const collapsedSectionsRef = useRef<Record<string, boolean>>({});
   const lastActiveSectionUpdateAtRef = useRef(0);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(
@@ -1269,6 +1309,22 @@ export function ThreePanelInterface() {
   }, [toast]);
 
   useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  useEffect(() => {
+    reorderSessionOnNextPersistRef.current = false;
+  }, [sessionId]);
+
+  useEffect(() => {
+    sessionMessagesLoadedRef.current = sessionMessagesLoaded;
+  }, [sessionMessagesLoaded]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
     collapsedSectionsRef.current = collapsedSections;
   }, [collapsedSections]);
 
@@ -1278,6 +1334,36 @@ export function ThreePanelInterface() {
       lastStreamingUiUpdateAtRef.current = 0;
     }
   }, [streamingMessageId]);
+
+  const buildScopedWorkspaceParams = useCallback(
+    (
+      params: Record<string, string | number | boolean | null | undefined>,
+      options?: { sessionId?: string | null }
+    ) =>
+      withWorkspaceScopeParams(
+        params,
+        selectedWorkspaceId,
+        options?.sessionId ?? sessionIdRef.current ?? sessionId
+      ),
+    [selectedWorkspaceId, sessionId]
+  );
+
+  const buildScopedWorkspaceUrl = useCallback(
+    (
+      endpoint: string,
+      params: Record<string, string | number | boolean | null | undefined>,
+      options?: { sessionId?: string | null }
+    ) =>
+      buildScopedWorkspaceUrlFromLib(
+        endpoint,
+        params,
+        selectedWorkspaceId,
+        options?.sessionId ?? sessionIdRef.current ?? sessionId
+      ),
+    [selectedWorkspaceId, sessionId]
+  );
+
+  const commandHistory = useCommandHistory(selectedWorkspaceId, sessionId, messages);
 
   const scrollToBottom = useCallback((force: boolean = false) => {
     const now = Date.now();
@@ -1352,43 +1438,92 @@ export function ThreePanelInterface() {
     [sortSessions]
   );
 
-  const loadSessions = useCallback(async () => {
+  /** 仅更新列表中已有项的展示字段，不改变顺序（避免「点选会话」因 updated_at 变化跳到最上） */
+  const patchSessionPreservingOrder = useCallback(
+    (session: SessionSummary | null | undefined) => {
+      if (!session) return;
+      setSessions((prev) => {
+        const idx = prev.findIndex((item) => item.id === session.id);
+        if (idx === -1) {
+          return sortSessions([...prev, session]);
+        }
+        const next = [...prev];
+        next[idx] = { ...next[idx], ...session };
+        return next;
+      });
+    },
+    [sortSessions]
+  );
+
+  const loadSessions = useCallback(async (workspaceId = selectedWorkspaceId) => {
+    if (!workspaceId) {
+      setSessions([]);
+      return [] as SessionSummary[];
+    }
     setSessionsLoading(true);
     try {
-      const response = await apiFetch(API_URLS.SESSIONS, { cache: "no-store" });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const data = await response.json();
-      const nextSessions = sortSessions(
-        Array.isArray(data?.sessions) ? data.sessions : []
-      );
+      const { sessions: loadedSessions } = await listSessionsForWorkspace(workspaceId);
+      const nextSessions = sortSessions(loadedSessions as SessionSummary[]);
       setSessions(nextSessions);
       return nextSessions;
     } finally {
       setSessionsLoading(false);
     }
-  }, [sortSessions]);
+  }, [selectedWorkspaceId, sortSessions]);
 
   const createSession = useCallback(
     async (name = "") => {
-      const response = await apiFetch(API_URLS.SESSIONS, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ name }),
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+      if (!selectedWorkspaceId) {
+        throw new Error("No workspace selected");
       }
-      const data = (await response.json()) as SessionDetailResponse;
+      const { detail: data } = await createSessionForWorkspace(selectedWorkspaceId, name);
       if (data?.session) {
         upsertSession(data.session);
       }
       return data;
     },
-    [upsertSession]
+    [selectedWorkspaceId, upsertSession]
+  );
+
+  /** 未选中会话时，首次发消息会创建新会话（不与侧边栏已有会话自动合并） */
+  const createSessionOnFirstSend = useCallback(async (): Promise<string> => {
+    if (sessionIdRef.current) return sessionIdRef.current;
+    if (sessionBootstrapPromiseRef.current) {
+      return sessionBootstrapPromiseRef.current;
+    }
+    const promise = (async (): Promise<string> => {
+      try {
+        const created = await createSession();
+        const nextId = created.session.id;
+        sessionIdRef.current = nextId;
+        setSessionId(nextId);
+        return nextId;
+      } finally {
+        sessionBootstrapPromiseRef.current = null;
+      }
+    })();
+    sessionBootstrapPromiseRef.current = promise;
+    return promise;
+  }, [createSession]);
+
+  const waitForSessionHydrated = useCallback(
+    async (targetSessionId: string, timeoutMs = 20000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (
+          sessionIdRef.current === targetSessionId &&
+          hydratedSessionIdRef.current === targetSessionId &&
+          sessionMessagesLoadedRef.current
+        ) {
+          return;
+        }
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve()),
+        );
+      }
+      throw new Error("Session hydration timeout");
+    },
+    [],
   );
 
   const clearChat = useCallback(() => {
@@ -1411,7 +1546,9 @@ export function ThreePanelInterface() {
   const handleCreateSession = useCallback(async () => {
     try {
       const created = await createSession();
-      setSessionId(created.session.id);
+      const id = created.session.id;
+      sessionIdRef.current = id;
+      setSessionId(id);
       toast({
         description: uiLanguage === "zh" ? "会话已创建" : "Session created",
       });
@@ -1425,6 +1562,37 @@ export function ThreePanelInterface() {
     }
   }, [createSession, toast, uiLanguage]);
 
+  const handleCreateWorkspace = useCallback(async () => {
+    const nextName = window.prompt(
+      uiLanguage === "zh" ? "输入工作区名称" : "Enter a workspace name",
+      uiLanguage === "zh" ? "新的工作区" : "New Workspace"
+    );
+    if (!nextName?.trim()) return;
+    try {
+      const created = await createWorkspace(nextName.trim());
+      selectWorkspace(created.workspace_id);
+      toast({
+        description: uiLanguage === "zh" ? "工作区已创建" : "Workspace created",
+      });
+    } catch (error) {
+      console.error("Failed to create workspace:", error);
+      toast({
+        description:
+          uiLanguage === "zh" ? "创建工作区失败" : "Failed to create workspace",
+        variant: "destructive",
+      });
+    }
+  }, [createWorkspace, selectWorkspace, toast, uiLanguage]);
+
+  const handleEnterBlankWelcome = useCallback(() => {
+    sessionIdRef.current = "";
+    setSessionId("");
+    setMessages([createWelcomeMessage()]);
+    requestAnimationFrame(() => {
+      chatComposerTextareaRef.current?.focus();
+    });
+  }, []);
+
   const handleRenameSession = useCallback(
     async (session: SessionSummary) => {
       const nextName = window.prompt(
@@ -1433,21 +1601,12 @@ export function ThreePanelInterface() {
       );
       if (nextName === null) return;
       try {
-        const response = await apiFetch(
-          `${API_URLS.SESSIONS}/${encodeURIComponent(session.id)}`,
-          {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ name: nextName }),
-          }
+        const nextSession = await renameSessionForWorkspace(
+          selectedWorkspaceId,
+          session.id,
+          nextName
         );
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const data = await response.json();
-        upsertSession(data?.session);
+        upsertSession(nextSession as SessionSummary);
       } catch (error) {
         console.error("Failed to rename session:", error);
         toast({
@@ -1457,7 +1616,7 @@ export function ThreePanelInterface() {
         });
       }
     },
-    [toast, uiLanguage, upsertSession]
+    [selectedWorkspaceId, toast, uiLanguage, upsertSession]
   );
 
   const handleDeleteSession = useCallback(
@@ -1481,21 +1640,15 @@ export function ThreePanelInterface() {
       if (!confirmed) return;
 
       try {
-        const response = await apiFetch(
-          `${API_URLS.SESSIONS}/${encodeURIComponent(targetSessionId)}`,
-          { method: "DELETE" }
-        );
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
+        await deleteSessionForWorkspace(selectedWorkspaceId, targetSessionId);
         const remaining = sessions.filter((item) => item.id !== targetSessionId);
         setSessions(remaining);
         if (targetSessionId === sessionId) {
           if (remaining.length > 0) {
             setSessionId(remaining[0].id);
           } else {
-            const created = await createSession();
-            setSessionId(created.session.id);
+            sessionIdRef.current = "";
+            setSessionId("");
           }
         }
         toast({
@@ -1510,7 +1663,7 @@ export function ThreePanelInterface() {
         });
       }
     },
-    [createSession, isTyping, sessionId, sessions, toast, uiLanguage]
+    [isTyping, selectedWorkspaceId, sessionId, sessions, toast, uiLanguage]
   );
 
   useEffect(() => {
@@ -1519,67 +1672,96 @@ export function ThreePanelInterface() {
   }, [uiLanguage]);
 
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId) {
+      if (
+        hadPersistedSessionIdRef.current &&
+        typeof window !== "undefined"
+      ) {
+        localStorage.removeItem(currentSessionStorageKey);
+      }
+      return;
+    }
+    hadPersistedSessionIdRef.current = true;
     if (typeof window === "undefined") return;
-    localStorage.setItem(CURRENT_SESSION_STORAGE_KEY, sessionId);
+    localStorage.setItem(currentSessionStorageKey, sessionId);
+  }, [currentSessionStorageKey, sessionId]);
+
+  /** 未选中任何会话时：仅展示欢迎语，视为已就绪（无需拉取会话详情） */
+  useEffect(() => {
+    if (sessionId) return;
+    hydratedSessionIdRef.current = null;
+    setSessionMessagesLoaded(true);
+    setMessages([createWelcomeMessage()]);
   }, [sessionId]);
 
   useEffect(() => {
-    if (sessionsBootstrappedRef.current) return;
-    sessionsBootstrappedRef.current = true;
     let active = true;
-    const initializeSessions = async () => {
+    if (!selectedWorkspaceId) {
+      setSessions([]);
+      sessionIdRef.current = "";
+      setSessionId("");
+      return () => {
+        active = false;
+      };
+    }
+    const bootstrap = async () => {
+      const skipRestoreSession = consumeFreshLoginChatBootstrap();
       try {
+        const nextSessions = await loadSessions(selectedWorkspaceId);
+        if (!active) return;
+        sessionIdRef.current = "";
+        setSessionId("");
+        if (skipRestoreSession) {
+          if (typeof window !== "undefined") {
+            localStorage.removeItem(currentSessionStorageKey);
+          }
+          return;
+        }
         const preferredSessionId =
           typeof window !== "undefined"
-            ? localStorage.getItem(CURRENT_SESSION_STORAGE_KEY)
+            ? localStorage.getItem(currentSessionStorageKey)
             : "";
-        const nextSessions = await loadSessions();
-        if (!active) return;
-        if (nextSessions.length > 0) {
-          const nextSessionId =
-            nextSessions.find((item) => item.id === preferredSessionId)?.id ||
-            nextSessions[0].id;
-          setSessionId(nextSessionId);
-        } else {
-          const created = await createSession();
-          if (!active) return;
-          setSessionId(created.session.id);
+        if (
+          preferredSessionId &&
+          nextSessions.some((s) => s.id === preferredSessionId)
+        ) {
+          sessionIdRef.current = preferredSessionId;
+          setSessionId(preferredSessionId);
+        } else if (preferredSessionId && typeof window !== "undefined") {
+          localStorage.removeItem(currentSessionStorageKey);
         }
       } catch (error) {
-        console.error("Failed to initialize sessions:", error);
+        if (!active) return;
+        console.error("Failed to load sessions:", error);
         toast({
           description:
             uiLanguage === "zh"
-              ? "初始化会话失败"
-              : "Failed to initialize sessions",
+              ? "加载会话列表失败"
+              : "Failed to load sessions",
           variant: "destructive",
         });
       }
     };
-    void initializeSessions();
+    void bootstrap();
     return () => {
       active = false;
     };
-  }, [createSession, loadSessions, toast, uiLanguage]);
+  }, [currentSessionStorageKey, loadSessions, selectedWorkspaceId, toast, uiLanguage]);
 
   useEffect(() => {
     if (!sessionId) return;
     let active = true;
+    hydratedSessionIdRef.current = null;
     setSessionMessagesLoaded(false);
     const loadCurrentSession = async () => {
       try {
-        const response = await apiFetch(
-          `${API_URLS.SESSIONS}/${encodeURIComponent(sessionId)}`,
-          { cache: "no-store" }
-        );
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const data = (await response.json()) as SessionDetailResponse;
+        const data = (await getSessionDetailForWorkspace(
+          selectedWorkspaceId,
+          sessionId
+        )) as SessionDetailResponse;
         if (!active) return;
         setMessages(restoreMessages(data?.messages));
-        upsertSession(data?.session);
+        patchSessionPreservingOrder(data?.session);
       } catch (error) {
         console.error("Failed to load session detail:", error);
         if (!active) return;
@@ -1593,6 +1775,7 @@ export function ThreePanelInterface() {
         });
       } finally {
         if (active) {
+          hydratedSessionIdRef.current = sessionId;
           setSessionMessagesLoaded(true);
         }
       }
@@ -1601,7 +1784,7 @@ export function ThreePanelInterface() {
     return () => {
       active = false;
     };
-  }, [sessionId, toast, uiLanguage, upsertSession]);
+  }, [patchSessionPreservingOrder, selectedWorkspaceId, sessionId, toast, uiLanguage]);
 
   useEffect(() => {
     if (!sessionId || !sessionMessagesLoaded) return;
@@ -1614,6 +1797,10 @@ export function ThreePanelInterface() {
     saveChatTimerRef.current = window.setTimeout(async () => {
       try {
         const payload = {
+          workspace_id:
+            selectedWorkspaceId && !isLegacyWorkspaceId(selectedWorkspaceId)
+              ? selectedWorkspaceId
+              : undefined,
           messages: messages.map((message) => ({
             ...message,
             timestamp: (
@@ -1623,21 +1810,17 @@ export function ThreePanelInterface() {
             ).toISOString(),
           })),
         };
-        const response = await apiFetch(
-          `${API_URLS.SESSIONS}/${encodeURIComponent(sessionId)}/messages`,
-          {
-            method: "PUT",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(payload),
-          }
-        );
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+        const data = (await saveSessionMessagesForWorkspace(
+          selectedWorkspaceId,
+          sessionId,
+          payload
+        )) as SessionDetailResponse;
+        if (reorderSessionOnNextPersistRef.current) {
+          reorderSessionOnNextPersistRef.current = false;
+          upsertSession(data?.session);
+        } else {
+          patchSessionPreservingOrder(data?.session);
         }
-        const data = (await response.json()) as SessionDetailResponse;
-        upsertSession(data?.session);
       } catch (error) {
         console.error("Failed to save session messages:", error);
       } finally {
@@ -1651,17 +1834,26 @@ export function ThreePanelInterface() {
         saveChatTimerRef.current = null;
       }
     };
-  }, [isTyping, messages, sessionId, sessionMessagesLoaded, upsertSession]);
+  }, [
+    isTyping,
+    messages,
+    selectedWorkspaceId,
+    sessionId,
+    sessionMessagesLoaded,
+    patchSessionPreservingOrder,
+    upsertSession,
+  ]);
 
   const loadWorkspaceFiles = useCallback(async () => {
-    if (!sessionId) return;
+    const scopeParams = buildScopedWorkspaceParams({}, { sessionId });
+    if (!scopeParams.session_id && !scopeParams.workspace_id) return;
     if (workspaceFilesLoadingRef.current) return;
     const controller = new AbortController();
     workspaceFilesAbortRef.current = controller;
     workspaceFilesLoadingRef.current = true;
     try {
       const response = await apiFetch(
-        `${API_URLS.WORKSPACE_FILES}?session_id=${sessionId}`,
+        buildScopedWorkspaceUrl(API_CONFIG.ENDPOINTS.WORKSPACE_FILES, {}, { sessionId }),
         {
           signal: controller.signal,
           cache: "no-store",
@@ -1708,7 +1900,7 @@ export function ThreePanelInterface() {
       }
       workspaceFilesLoadingRef.current = false;
     }
-  }, [sessionId]);
+  }, [buildScopedWorkspaceParams, buildScopedWorkspaceUrl, sessionId]);
 
   useEffect(() => {
     if (!sessionId) {
@@ -1740,10 +1932,11 @@ export function ThreePanelInterface() {
   }, []);
 
   const loadWorkspaceTree = async () => {
-    if (!sessionId) return;
+    const scopeParams = buildScopedWorkspaceParams({}, { sessionId });
+    if (!scopeParams.session_id && !scopeParams.workspace_id) return;
     try {
       const res = await apiFetch(
-        `${API_URLS.WORKSPACE_TREE}?session_id=${sessionId}`
+        buildScopedWorkspaceUrl(API_CONFIG.ENDPOINTS.WORKSPACE_TREE, {}, { sessionId })
       );
       if (res.ok) {
         const data = await res.json();
@@ -1770,9 +1963,26 @@ export function ThreePanelInterface() {
       sessions: uiLanguage === "zh" ? "会话" : "Sessions",
       sessionsHint:
         uiLanguage === "zh"
-          ? "新建、切换和删除会话，消息会持久化保存"
-          : "Create, switch, and delete sessions with persisted messages.",
-      newSession: uiLanguage === "zh" ? "新建会话" : "New Session",
+          ? "当前工作目录下的会话；聊天记忆按会话隔离。"
+          : "Sessions under the selected workspace; chat memory stays session-isolated.",
+      newSessionAndOpen:
+        uiLanguage === "zh" ? "新建会话并打开" : "New session & open",
+      welcomeBannerIntro:
+        uiLanguage === "zh"
+          ? "当前未选中会话。请选择一种方式开始："
+          : "No session selected. Choose how to start:",
+      welcomeBlankChat:
+        uiLanguage === "zh"
+          ? "空白对话（暂不建会话）"
+          : "Blank chat (no session yet)",
+      welcomeBlankChatHint:
+        uiLanguage === "zh"
+          ? "保持欢迎页；发送第一条消息时会自动创建并进入新会话。"
+          : "Stay on the welcome screen; your first message creates a new session.",
+      welcomeNewSessionHint:
+        uiLanguage === "zh"
+          ? "立即在服务端创建会话并加载该会话（可随时在左侧切换）。"
+          : "Create a session on the server now and open it (switch anytime in the sidebar).",
       renameSession: uiLanguage === "zh" ? "重命名" : "Rename",
       deleteSession: uiLanguage === "zh" ? "删除" : "Delete",
       emptySessions:
@@ -1780,8 +1990,34 @@ export function ThreePanelInterface() {
       workspace: uiLanguage === "zh" ? "工作区" : "Workspace",
       workspaceHint:
         uiLanguage === "zh"
-          ? "文件、提示词与分类下载都放在这里"
-          : "Files, prompts, and bundle downloads live here.",
+          ? "切换工作目录；文件、环境与生成脚本按工作区共享。"
+          : "Switch workspaces; files, environment, and generated scripts are shared per workspace.",
+      workspaces: uiLanguage === "zh" ? "工作目录" : "Workspaces",
+      workspacesHint:
+        uiLanguage === "zh"
+          ? "每个工作目录共享文件与环境，不同用户彼此隔离。"
+          : "Each workspace shares files and environment, with user isolation across accounts.",
+      createWorkspace:
+        uiLanguage === "zh" ? "新建工作区" : "New workspace",
+      refreshWorkspaces:
+        uiLanguage === "zh" ? "刷新工作区" : "Refresh workspaces",
+      legacyWorkspaceBadge:
+        uiLanguage === "zh" ? "兼容模式" : "Legacy mode",
+      emptyWorkspaces:
+        uiLanguage === "zh"
+          ? "还没有工作区，先创建一个再开始。"
+          : "No workspaces yet. Create one to get started.",
+      renameWorkspace:
+        uiLanguage === "zh" ? "输入工作区名称" : "Enter a workspace name",
+      createWorkspaceFailed:
+        uiLanguage === "zh" ? "创建工作区失败" : "Failed to create workspace",
+      workspaceCreated:
+        uiLanguage === "zh" ? "工作区已创建" : "Workspace created",
+      commandHistory: uiLanguage === "zh" ? "命令历史" : "Command history",
+      commandHistoryHint:
+        uiLanguage === "zh"
+          ? "命令、脚本生成和环境动作会显示在对话区顶部。"
+          : "Commands, script generation, and environment actions appear at the top of the dialog.",
       language: uiLanguage === "zh" ? "系统语言" : "Language",
       uploaded: uiLanguage === "zh" ? "上传文件" : "Uploaded",
       generated: uiLanguage === "zh" ? "生成文件" : "Generated",
@@ -5261,16 +5497,6 @@ export function ThreePanelInterface() {
       await handleStopMessage();
       return;
     }
-    if (!sessionId) {
-      toastRef.current({
-        description:
-          uiLanguage === "zh"
-            ? "会话尚未初始化，请稍后再试"
-            : "The session is still initializing. Please try again in a moment.",
-        variant: "destructive",
-      });
-      return;
-    }
     const trimmedCustomModelName = customModelName.trim();
     if (llmProvider === "heywhale" && !heywhaleApiKey.trim()) {
       toastRef.current({
@@ -5294,17 +5520,58 @@ export function ThreePanelInterface() {
       return;
     }
     if (!inputValue.trim() && attachments.length === 0) return;
-    const baseMessageIndex = messages.length;
+
+    const textSnapshot = inputValue;
+    const attachSnapshot =
+      attachments.length > 0 ? [...attachments] : undefined;
+
+    let effectiveSessionId = sessionIdRef.current;
+    if (!effectiveSessionId) {
+      try {
+        effectiveSessionId = await createSessionOnFirstSend();
+      } catch (error) {
+        console.error("Session bootstrap failed:", error);
+        toastRef.current({
+          description:
+            uiLanguage === "zh"
+              ? "初始化会话失败"
+              : "Failed to initialize session",
+          variant: "destructive",
+        });
+        return;
+      }
+    }
+    try {
+      await waitForSessionHydrated(effectiveSessionId);
+    } catch {
+      toastRef.current({
+        description:
+          uiLanguage === "zh"
+            ? "会话加载超时，请重试"
+            : "Session took too long to load. Please try again.",
+        variant: "destructive",
+      });
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+
+    const msgsSnapshot = messagesRef.current;
+    const baseMessageIndex = msgsSnapshot.length;
     const aiMessageIndex = baseMessageIndex + 1;
 
     const newMessage: Message = {
       id: Date.now().toString(),
-      content: inputValue,
+      content: textSnapshot,
       sender: "user",
       timestamp: new Date(),
-      attachments: attachments.length > 0 ? [...attachments] : undefined,
+      attachments: attachSnapshot,
     };
 
+    reorderSessionOnNextPersistRef.current = true;
     setMessages((prev) => [...prev, newMessage]);
     setInputValue("");
     setAttachments([]);
@@ -5345,7 +5612,7 @@ export function ThreePanelInterface() {
                   },
                 ]
               : []),
-            ...messages
+            ...msgsSnapshot
               .filter((m) => !m.localOnly)
               .map((msg) => ({
                 role: msg.sender === "user" ? "user" : "assistant",
@@ -5353,11 +5620,11 @@ export function ThreePanelInterface() {
               })),
             {
               role: "user",
-              content: inputValue,
+              content: textSnapshot,
             },
           ],
           stream: true,
-          session_id: sessionId,
+          session_id: effectiveSessionId,
         }),
       });
 
@@ -5627,6 +5894,7 @@ export function ThreePanelInterface() {
         <div className={stacked ? "space-y-3" : "flex gap-3 items-end"}>
           {stacked ? (
             <Textarea
+              ref={chatComposerTextareaRef}
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               placeholder={
@@ -5657,6 +5925,7 @@ export function ThreePanelInterface() {
               </Button>
               <div className="flex-1 relative">
                 <Textarea
+                  ref={chatComposerTextareaRef}
                   value={inputValue}
                   onChange={(e) => setInputValue(e.target.value)}
                   placeholder={
@@ -5770,6 +6039,29 @@ export function ThreePanelInterface() {
                 ref={treeContainerRef}
                 className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 py-3 space-y-3"
               >
+                <WorkspaceSwitcher
+                  workspaces={workspaces}
+                  selectedWorkspaceId={selectedWorkspaceId}
+                  loading={workspacesLoading}
+                  mode={workspaceMode}
+                  canCreate={canCreateWorkspaces}
+                  onSelect={(workspaceId) => {
+                    selectWorkspace(workspaceId);
+                  }}
+                  onCreate={canCreateWorkspaces ? () => void handleCreateWorkspace() : undefined}
+                  onRefresh={() => {
+                    void refreshWorkspaces();
+                  }}
+                  labels={{
+                    title: textLabels.workspaces,
+                    hint: textLabels.workspacesHint,
+                    create: textLabels.createWorkspace,
+                    refresh: textLabels.refreshWorkspaces,
+                    legacyBadge: textLabels.legacyWorkspaceBadge,
+                    empty: textLabels.emptyWorkspaces,
+                  }}
+                />
+
                 <Card className="rounded-2xl border-gray-200/80 dark:border-gray-800/80 p-3 space-y-3">
                   <div className="flex items-start justify-between gap-3">
                     <div>
@@ -5784,11 +6076,11 @@ export function ThreePanelInterface() {
                       variant="outline"
                       size="sm"
                       className="rounded-xl"
-                      onClick={handleCreateSession}
+                      onClick={() => void handleCreateSession()}
                       disabled={sessionsLoading}
                     >
                       <Plus className="h-4 w-4 mr-1" />
-                      {textLabels.newSession}
+                      {textLabels.newSessionAndOpen}
                     </Button>
                   </div>
                   <div className="space-y-2">
@@ -5812,7 +6104,10 @@ export function ThreePanelInterface() {
                               <button
                                 type="button"
                                   className="min-w-0 flex-1 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                                onClick={() => setSessionId(session.id)}
+                                onClick={() => {
+                                  sessionIdRef.current = session.id;
+                                  setSessionId(session.id);
+                                }}
                               >
                                 <div className="flex items-center gap-2">
                                   <MessageSquare className="h-4 w-4 shrink-0 text-gray-500 dark:text-gray-400" />
@@ -6495,6 +6790,48 @@ export function ThreePanelInterface() {
 
               <div className="relative z-10">{renderedStepNavigator}</div>
 
+              {!sessionId && (
+                <div className="relative z-10 shrink-0 px-4 pt-3 pb-2 border-b border-gray-200/80 dark:border-gray-800/80 bg-sky-50/70 dark:bg-sky-950/25">
+                  <div className="rounded-2xl border border-sky-200/90 dark:border-sky-900/50 bg-white/95 dark:bg-gray-950/90 px-3 py-3 sm:px-4 space-y-3 shadow-sm">
+                    <p className="text-xs text-gray-600 dark:text-gray-400 leading-relaxed">
+                      {textLabels.welcomeBannerIntro}
+                    </p>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-stretch">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="rounded-xl h-auto min-h-9 py-2 px-3 whitespace-normal text-left sm:text-center sm:flex-1 border-sky-200 dark:border-sky-900/60"
+                        title={textLabels.welcomeBlankChatHint}
+                        onClick={handleEnterBlankWelcome}
+                      >
+                        <span className="text-xs font-medium leading-snug">
+                          {textLabels.welcomeBlankChat}
+                        </span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="default"
+                        size="sm"
+                        className="rounded-xl h-auto min-h-9 py-2 px-3 whitespace-normal text-left sm:text-center sm:flex-1 bg-sky-600 hover:bg-sky-700 text-white dark:bg-sky-700 dark:hover:bg-sky-600"
+                        title={textLabels.welcomeNewSessionHint}
+                        onClick={() => void handleCreateSession()}
+                        disabled={sessionsLoading}
+                      >
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium leading-snug">
+                          <Plus className="h-3.5 w-3.5 shrink-0" />
+                          {textLabels.newSessionAndOpen}
+                        </span>
+                      </Button>
+                    </div>
+                    <p className="text-[11px] text-gray-500 dark:text-gray-500 leading-snug space-y-1">
+                      <span className="block">{textLabels.welcomeBlankChatHint}</span>
+                      <span className="block">{textLabels.welcomeNewSessionHint}</span>
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Chat Messages */}
               <div
                 ref={messagesContainerRef}
@@ -6523,6 +6860,7 @@ export function ThreePanelInterface() {
                   </Button>
                   <div className="flex-1 relative">
                     <Textarea
+                      ref={chatComposerTextareaRef}
                       value={inputValue}
                       onChange={(e) => setInputValue(e.target.value)}
                       placeholder={

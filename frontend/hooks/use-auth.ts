@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { clearAccessToken, getAccessToken, setAccessToken } from "@/lib/auth";
+import {
+  clearAccessToken,
+  getAccessToken,
+  markFreshLoginChatBootstrap,
+  setAccessToken,
+} from "@/lib/auth";
 import { apiFetch } from "@/lib/api-client";
 import { API_URLS } from "@/lib/config";
 
@@ -40,6 +45,7 @@ export function useAuth() {
   }, []);
 
   const login = useCallback((token: string, nextUser?: AuthUser | null) => {
+    markFreshLoginChatBootstrap();
     setAccessToken(token);
     setUser(nextUser ?? null);
   }, []);

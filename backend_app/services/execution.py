@@ -3,14 +3,88 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
-import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
+from .command_history import (
+    append_workspace_command_event,
+    create_workspace_command_event,
+    persist_command_finished_metadata,
+    persist_command_started_metadata,
+)
 from .docker_executor import ensure_execution_backend_ready, execute_python_in_docker
+from .sandbox_env import build_sandbox_env, resolve_workspace_python
 from .workspace import build_download_url, register_generated_paths, uniquify_path
 from ..errors import AppError, map_exception
 from ..settings import IMAGE_EXTENSIONS, settings
+
+
+def _safe_step_label(step_label: str) -> str:
+    raw = "".join(ch.lower() if ch.isalnum() else "_" for ch in (step_label or "analysis"))
+    cleaned = "_".join(segment for segment in raw.split("_") if segment)
+    return cleaned or "analysis"
+
+
+def _next_step_script_number(generated_root: Path) -> int:
+    max_index = 0
+    for candidate in generated_root.glob("step_*_*.py"):
+        parts = candidate.stem.split("_", 2)
+        if len(parts) < 3:
+            continue
+        try:
+            max_index = max(max_index, int(parts[1]))
+        except ValueError:
+            continue
+    return max_index + 1
+
+
+def persist_step_script(
+    code_str: str,
+    workspace_dir: str,
+    session_id: str,
+    *,
+    step_label: str = "analysis",
+) -> Path:
+    workspace_root = Path(workspace_dir).resolve()
+    generated_root = workspace_root / "generated"
+    generated_root.mkdir(parents=True, exist_ok=True)
+
+    step_number = _next_step_script_number(generated_root)
+    script_path = uniquify_path(
+        generated_root / f"step_{step_number:02d}_{_safe_step_label(step_label)}.py"
+    )
+    script_path.write_text(code_str.rstrip() + "\n", encoding="utf-8")
+
+    rel_path = script_path.relative_to(workspace_root).as_posix()
+    register_generated_paths(session_id, [rel_path])
+    append_workspace_command_event(
+        workspace_dir,
+        create_workspace_command_event(
+            event_type="script_generated",
+            session_id=session_id,
+            command_text=str(script_path.name),
+            command_kind="python",
+            generated_file_relpath=rel_path,
+            status="completed",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    return script_path
+
+
+def _relative_to_workspace(path: Path, workspace_root: Path) -> str:
+    try:
+        return path.resolve().relative_to(workspace_root.resolve()).as_posix()
+    except Exception:
+        return path.name
+
+
+def _excerpt(text: str | None, max_chars: int = 4000) -> str | None:
+    if text is None:
+        return None
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars]}…"
 
 
 def execute_code_safe(
@@ -18,29 +92,100 @@ def execute_code_safe(
     workspace_dir: str,
     session_id: str = "default",
     timeout_sec: int | None = None,
+    *,
+    workspace_id: str | None = None,
+    user_id: str | None = None,
 ) -> str:
     timeout_sec = timeout_sec or settings.execution_timeout_sec
     exec_cwd = os.path.abspath(workspace_dir)
     os.makedirs(exec_cwd, exist_ok=True)
-    tmp_path: str | None = None
+    workspace_root = Path(exec_cwd).resolve()
+    command_scope_id = workspace_id or session_id
+    step_script_path = persist_step_script(code_str, exec_cwd, command_scope_id)
+    rel_script_path = _relative_to_workspace(step_script_path, workspace_root)
+    interpreter_path = ""
+    command_text = ""
     try:
         if settings.use_docker_execution:
             ensure_execution_backend_ready(session_id)
-        fd, tmp_path = tempfile.mkstemp(suffix=".py", dir=exec_cwd)
-        os.close(fd)
-        with open(tmp_path, "w", encoding="utf-8") as file:
-            file.write(code_str)
+            command_text = f"docker:{rel_script_path}"
+        else:
+            python_path = resolve_workspace_python(exec_cwd)
+            interpreter_path = str(python_path)
+            command_text = f"{python_path.name} {rel_script_path}"
 
+        append_workspace_command_event(
+            exec_cwd,
+            create_workspace_command_event(
+                event_type="command_started",
+                session_id=session_id,
+                workspace_id=command_scope_id,
+                user_id=user_id or "",
+                command_text=command_text,
+                command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                status="running",
+                generated_file_relpath=rel_script_path,
+            ),
+        )
+        if user_id and workspace_id:
+            persist_command_started_metadata(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                session_id=session_id,
+                command_text=command_text,
+                command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                metadata={"generated_file_relpath": rel_script_path},
+            )
         if settings.use_docker_execution:
-            return execute_python_in_docker(tmp_path, exec_cwd, timeout_sec, session_id)
+            execution_output = execute_python_in_docker(
+                str(step_script_path),
+                exec_cwd,
+                timeout_sec,
+                session_id,
+            )
+            append_workspace_command_event(
+                exec_cwd,
+                create_workspace_command_event(
+                    event_type="command_finished",
+                    session_id=session_id,
+                    workspace_id=command_scope_id,
+                    user_id=user_id or "",
+                    command_text=command_text,
+                    command_kind="python",
+                    cwd_relpath=".",
+                    interpreter_path=interpreter_path,
+                    status="completed",
+                    exit_code=0,
+                    stdout_excerpt=_excerpt(execution_output),
+                    generated_file_relpath=rel_script_path,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            if user_id and workspace_id:
+                persist_command_finished_metadata(
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    session_id=session_id,
+                    command_text=command_text,
+                    command_kind="python",
+                    cwd_relpath=".",
+                    interpreter_path=interpreter_path,
+                    status="completed",
+                    exit_code=0,
+                    stdout_excerpt=execution_output,
+                    generated_file_relpath=rel_script_path,
+                    metadata={"generated_file_relpath": rel_script_path},
+                )
+            return execution_output
 
-        child_env = os.environ.copy()
-        child_env.setdefault("MPLBACKEND", "Agg")
-        child_env.setdefault("QT_QPA_PLATFORM", "offscreen")
-        child_env.pop("DISPLAY", None)
+        child_env = build_sandbox_env(Path(interpreter_path))
 
         completed = subprocess.run(
-            [sys.executable, tmp_path],
+            [interpreter_path, str(step_script_path)],
             cwd=exec_cwd,
             capture_output=True,
             text=True,
@@ -49,8 +194,75 @@ def execute_code_safe(
             timeout=timeout_sec,
             env=child_env,
         )
-        return (completed.stdout or "") + (completed.stderr or "")
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        append_workspace_command_event(
+            exec_cwd,
+                create_workspace_command_event(
+                    event_type="command_finished",
+                    session_id=session_id,
+                    workspace_id=command_scope_id,
+                    user_id=user_id or "",
+                    command_text=command_text,
+                    command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                status="completed" if completed.returncode == 0 else "failed",
+                exit_code=completed.returncode,
+                stdout_excerpt=_excerpt(stdout),
+                stderr_excerpt=_excerpt(stderr),
+                generated_file_relpath=rel_script_path,
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        if user_id and workspace_id:
+            persist_command_finished_metadata(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                session_id=session_id,
+                command_text=command_text,
+                command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                status="completed" if completed.returncode == 0 else "failed",
+                exit_code=completed.returncode,
+                stdout_excerpt=stdout,
+                stderr_excerpt=stderr,
+                generated_file_relpath=rel_script_path,
+                metadata={"generated_file_relpath": rel_script_path},
+            )
+        return stdout + stderr
     except subprocess.TimeoutExpired:
+        append_workspace_command_event(
+            exec_cwd,
+            create_workspace_command_event(
+                event_type="command_finished",
+                session_id=session_id,
+                workspace_id=command_scope_id,
+                user_id=user_id or "",
+                command_text=command_text or rel_script_path,
+                command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                status="timeout",
+                generated_file_relpath=rel_script_path,
+                metadata={"timeout_sec": timeout_sec},
+                finished_at=datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        if user_id and workspace_id:
+            persist_command_finished_metadata(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                session_id=session_id,
+                command_text=command_text or rel_script_path,
+                command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                status="timeout",
+                generated_file_relpath=rel_script_path,
+                metadata={"timeout_sec": timeout_sec, "generated_file_relpath": rel_script_path},
+            )
         raise AppError(
             code="EXECUTION_TIMEOUT",
             message="代码执行超时。",
@@ -60,13 +272,38 @@ def execute_code_safe(
             details={"session_id": session_id, "timeout_sec": timeout_sec},
         )
     except Exception as exc:
+        append_workspace_command_event(
+            exec_cwd,
+            create_workspace_command_event(
+                event_type="execution_error",
+                session_id=session_id,
+                workspace_id=command_scope_id,
+                user_id=user_id or "",
+                command_text=command_text or rel_script_path,
+                command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                status="failed",
+                stderr_excerpt=_excerpt(str(exc)),
+                generated_file_relpath=rel_script_path,
+                finished_at=datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        if user_id and workspace_id:
+            persist_command_finished_metadata(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                session_id=session_id,
+                command_text=command_text or rel_script_path,
+                command_kind="python",
+                cwd_relpath=".",
+                interpreter_path=interpreter_path,
+                status="failed",
+                stderr_excerpt=str(exc),
+                generated_file_relpath=rel_script_path,
+                metadata={"generated_file_relpath": rel_script_path},
+            )
         raise map_exception(exc, surface="executor", session_id=session_id) from exc
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
 
 def snapshot_workspace_files(workspace_dir: str) -> dict[Path, tuple[int, int]]:

@@ -13,6 +13,7 @@ from .routers.auth import router as auth_router
 from .routers.chat import router as chat_router
 from .routers.export import router as export_router
 from .routers.sessions import router as sessions_router
+from .routers.workspaces import router as workspaces_router
 from .routers.workspace import router as workspace_router
 from .services.auth_rate_limit import close_auth_rate_limit_redis
 from .services.docker_executor import ensure_execution_backend_ready, shutdown_execution_backend
@@ -86,6 +87,7 @@ def create_app() -> FastAPI:
 
     app.include_router(workspace_router)
     app.include_router(sessions_router)
+    app.include_router(workspaces_router)
     app.include_router(chat_router)
     app.include_router(export_router)
     app.include_router(auth_router)
