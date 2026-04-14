@@ -192,3 +192,8 @@ Behavior details:
 - `Dockerfile.exec`: Docker image for code execution
 - `workspace/`: per-session workspace
 - `logs/`: runtime logs
+
+## Extension point index (start here)
+
+- Backend service-layer extension points: `backend_app/services/README.md`
+- Frontend three-panel “large file” extension points: `frontend/components/README.md`
