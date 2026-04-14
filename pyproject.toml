@@ -1,0 +1,38 @@
+[project]
+name = "deepanalyze-chat-v2-backend"
+version = "0.1.0"
+description = "Backend environment for the DeepAnalyze chat_v2 demo"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi==0.135.1",
+  "httpx==0.28.1",
+  "matplotlib==3.10.7",
+  "openai==2.8.0",
+  "openpyxl==3.1.5",
+  "pandas==2.3.3",
+  "pypandoc>=1.15",
+  "redis==5.2.1",
+  "python-multipart==0.0.26",
+  "uvicorn==0.38.0",
+  "sqlalchemy==2.0.44",
+  "asyncmy==0.2.10",
+  "aiosqlite==0.21.0",
+  "alembic==1.16.5",
+  "PyJWT==2.10.1",
+  "argon2-cffi==25.1.0",
+  "email-validator==2.3.0",
+  "cryptography==45.0.7",
+]
+
+[dependency-groups]
+dev = [
+  "pytest==8.4.2",
+  "pytest-asyncio==1.2.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"

@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from .auth.exceptions import AuthAPIError
+from .db import close_database
+from .routers.auth import router as auth_router
+from .routers.chat import router as chat_router
+from .routers.export import router as export_router
+from .routers.sessions import router as sessions_router
+from .routers.workspace import router as workspace_router
+from .services.auth_rate_limit import close_auth_rate_limit_redis
+from .services.docker_executor import ensure_execution_backend_ready, shutdown_execution_backend
+from .services.session_store import close_redis
+from .settings import settings
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    ensure_execution_backend_ready()
+    try:
+        yield
+    finally:
+        await close_auth_rate_limit_redis()
+        await close_database()
+        await close_redis()
+        shutdown_execution_backend()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_origins),
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    @app.exception_handler(AuthAPIError)
+    async def auth_api_error_handler(_: Request, exc: AuthAPIError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.code, "message": exc.message}},
+            headers=exc.headers,
+        )
+
+    app.include_router(workspace_router)
+    app.include_router(sessions_router)
+    app.include_router(chat_router)
+    app.include_router(export_router)
+    app.include_router(auth_router)
+    return app
+
+
+app = create_app()
