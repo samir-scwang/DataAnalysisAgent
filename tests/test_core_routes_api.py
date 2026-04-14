@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from backend_app.app import create_app
+from backend_app.db import init_models, reset_database_for_tests
+from backend_app.settings import settings
+
+
+@pytest.fixture()
+async def client(tmp_path: Path):
+    db_path = tmp_path / "core-routes-test.sqlite3"
+    object.__setattr__(settings, "mysql_url", f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    object.__setattr__(settings, "jwt_secret", "x" * 48)
+    object.__setattr__(settings, "jwt_issuer", "deepanalyze-test")
+    object.__setattr__(settings, "workspace_base_dir", str(tmp_path / "workspace"))
+
+    await reset_database_for_tests()
+    await init_models()
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+        yield async_client
+
+    await reset_database_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_workspace_upload_list_preview_download_delete_and_clear(client: AsyncClient):
+    session_id = "ws-flow"
+    upload = await client.post(
+        "/workspace/upload",
+        params={"session_id": session_id},
+        files=[
+            ("files", ("hello.txt", b"hello world", "text/plain")),
+            ("files", ("blocked.py", b"print('no')", "text/x-python")),
+        ],
+    )
+    assert upload.status_code == 200, upload.text
+    upload_payload = upload.json()
+    assert upload_payload["files"], upload.text
+    assert any(item["name"] == "hello.txt" for item in upload_payload["files"]), upload.text
+    assert upload_payload["rejected"] == ["blocked.py"], upload.text
+
+    listed = await client.get("/workspace/files", params={"session_id": session_id})
+    assert listed.status_code == 200, listed.text
+    files = listed.json()["files"]
+    hello = next((item for item in files if item["name"] == "hello.txt"), None)
+    assert hello is not None, f"expected hello.txt in list, got: {files}"
+    assert hello["preview_url"], f"expected preview_url for hello.txt, got: {hello}"
+    assert hello["download_url"], f"expected download_url for hello.txt, got: {hello}"
+
+    preview = await client.get(
+        "/workspace/preview",
+        params={"session_id": session_id, "path": "hello.txt"},
+    )
+    assert preview.status_code == 200, preview.text
+    preview_payload = preview.json()
+    assert preview_payload["kind"] == "text", preview.text
+    assert "hello world" in preview_payload["content"], preview.text
+
+    downloaded = await client.get(
+        "/workspace/download",
+        params={"session_id": session_id, "path": "hello.txt", "download": "1"},
+    )
+    assert downloaded.status_code == 200, downloaded.text
+    assert downloaded.content == b"hello world", "downloaded content mismatch for hello.txt"
+
+    deleted = await client.delete(
+        "/workspace/file",
+        params={"session_id": session_id, "path": "hello.txt"},
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["message"] == "deleted", deleted.text
+
+    cleared = await client.delete("/workspace/clear", params={"session_id": session_id})
+    assert cleared.status_code == 200, cleared.text
+
+    listed_after_clear = await client.get("/workspace/files", params={"session_id": session_id})
+    assert listed_after_clear.status_code == 200, listed_after_clear.text
+    assert listed_after_clear.json()["files"] == [], listed_after_clear.text
+
+
+@pytest.mark.asyncio
+async def test_workspace_invalid_path_is_rejected(client: AsyncClient):
+    response = await client.get("/workspace/download", params={"session_id": "bad-path", "path": "../secrets.txt"})
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "Invalid path", response.text
+
+
+@pytest.mark.asyncio
+async def test_export_report_creates_md_and_returns_clear_400(client: AsyncClient):
+    session_id = "export-flow"
+    ok = await client.post(
+        "/export/report",
+        json={
+            "session_id": session_id,
+            "title": "Demo Report",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": "<Answer>\nHello report\n</Answer>\n",
+                }
+            ],
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    payload = ok.json()
+    assert payload["message"] == "exported", ok.text
+    assert payload["files"]["md"] is not None, ok.text
+    assert payload["files"]["md"]["download_url"], ok.text
+    assert payload["pdf_status"] in {"ok", "missing_dependency", "missing_compiler", "failed"}, ok.text
+
+    bad = await client.post("/export/report", json={"session_id": session_id, "messages": "not-a-list"})
+    assert bad.status_code == 400, bad.text
+    assert bad.json()["detail"] == "messages must be a list", bad.text
+
+
+@pytest.mark.asyncio
+async def test_execute_code_success_and_no_code_error(client: AsyncClient):
+    missing = await client.post("/execute", json={"session_id": "exec-flow"})
+    assert missing.status_code == 200, missing.text
+    assert missing.json()["success"] is False, missing.text
+    assert "No code provided" in missing.json()["result"], missing.text
+
+    ok = await client.post(
+        "/execute",
+        json={"session_id": "exec-flow", "code": 'print("ok")'},
+    )
+    assert ok.status_code == 200, ok.text
+    ok_payload = ok.json()
+    assert ok_payload["success"] is True, ok.text
+    assert "ok" in ok_payload["result"], f"expected stdout to contain 'ok', got: {ok_payload['result']!r}"
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_stream_success_and_custom_requires_api_base(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    import backend_app.routers.chat as chat_router
+
+    def _fake_bot_stream(messages, workspace, session_id="default", runtime_config=None):
+        yield "<Answer>\n"
+        yield "hello"
+        yield "\n</Answer>\n"
+
+    monkeypatch.setattr(chat_router, "bot_stream", _fake_bot_stream)
+
+    response = await client.post(
+        "/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "workspace": [],
+            "session_id": "chat-flow",
+        },
+    )
+    assert response.status_code == 200, response.text
+    lines = [line async for line in response.aiter_lines() if line.strip()]
+    assert lines, "expected streaming response lines, got empty response"
+
+    first = json.loads(lines[0])
+    assert first["object"] == "chat.completion.chunk", f"unexpected first chunk: {first}"
+    assert first["choices"][0]["delta"]["content"] == "<Answer>\n", f"unexpected first chunk: {first}"
+
+    last = json.loads(lines[-1])
+    assert last["choices"][0]["finish_reason"] == "stop", f"expected stop chunk, got: {last}"
+
+    custom_missing = await client.post(
+        "/chat/completions",
+        json={
+            "provider": "custom",
+            "api_base": "",
+            "api_key": "x",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert custom_missing.status_code == 400, custom_missing.text
+    assert custom_missing.json()["detail"] == "Custom API base is required", custom_missing.text
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_stream_emits_error_chunk_on_failure(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    import backend_app.routers.chat as chat_router
+
+    def _failing_bot_stream(messages, workspace, session_id="default", runtime_config=None):
+        raise RuntimeError("boom")
+        yield "unreachable"
+
+    monkeypatch.setattr(chat_router, "bot_stream", _failing_bot_stream)
+
+    response = await client.post(
+        "/chat/completions",
+        json={"messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert response.status_code == 200, response.text
+    lines = [line async for line in response.aiter_lines() if line.strip()]
+    assert len(lines) >= 2, f"expected error chunk + stop chunk, got: {lines}"
+
+    error_chunk = json.loads(lines[0])
+    error_text = error_chunk["choices"][0]["delta"]["content"]
+    assert "Model service request failed" in error_text, f"unexpected error content: {error_text!r}"
+    assert "Original error: boom" in error_text, f"unexpected error content: {error_text!r}"
+
+    stop_chunk = json.loads(lines[-1])
+    assert stop_chunk["choices"][0]["finish_reason"] == "stop", f"expected stop chunk, got: {stop_chunk}"
+
