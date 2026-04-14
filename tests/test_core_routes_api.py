@@ -139,7 +139,7 @@ async def test_execute_code_success_and_no_code_error(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_chat_completions_stream_success_and_custom_requires_api_base(
+async def test_chat_completions_stream_success(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
     import backend_app.routers.chat as chat_router
@@ -169,6 +169,12 @@ async def test_chat_completions_stream_success_and_custom_requires_api_base(
 
     last = json.loads(lines[-1])
     assert last["choices"][0]["finish_reason"] == "stop", f"expected stop chunk, got: {last}"
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_custom_requires_api_base(client: AsyncClient):
+    # Empty body api_base falls back to settings.custom_api_base; clear it so validation runs.
+    object.__setattr__(settings, "custom_api_base", "")
 
     custom_missing = await client.post(
         "/chat/completions",
@@ -205,8 +211,8 @@ async def test_chat_completions_stream_emits_error_chunk_on_failure(
 
     error_chunk = json.loads(lines[0])
     error_text = error_chunk["choices"][0]["delta"]["content"]
-    assert "Model service request failed" in error_text, f"unexpected error content: {error_text!r}"
-    assert "Original error: boom" in error_text, f"unexpected error content: {error_text!r}"
+    assert "INTERNAL_ERROR" in error_text, f"unexpected error content: {error_text!r}"
+    assert "request_id" in error_text, f"unexpected error content: {error_text!r}"
 
     stop_chunk = json.loads(lines[-1])
     assert stop_chunk["choices"][0]["finish_reason"] == "stop", f"expected stop chunk, got: {stop_chunk}"

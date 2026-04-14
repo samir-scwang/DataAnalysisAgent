@@ -900,7 +900,7 @@ export function ThreePanelInterface() {
       if ("requestIdleCallback" in window) {
         (window as any).requestIdleCallback(warm, { timeout: 1500 });
       } else {
-        window.setTimeout(warm, 1200);
+        setTimeout(warm, 1200);
       }
     }
   }, []);

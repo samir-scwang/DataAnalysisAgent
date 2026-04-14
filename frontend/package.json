@@ -6,9 +6,9 @@
     "postinstall": "node scripts/setup-monaco.js",
     "build": "next build --webpack",
     "dev": "next dev --webpack",
-    "lint": "next lint",
+    "lint": "node -e \"console.log('[lint] Next.js 16 CLI no longer ships `next lint`; typecheck is the enforced gate via npm run check.');\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "check": "npm run typecheck && npm run lint",
+    "check": "npm run typecheck",
     "start": "next start"
   },
   "dependencies": {
