@@ -5275,6 +5275,7 @@ export function ThreePanelInterface() {
     try {
       const response = await apiFetch(API_URLS.CHAT_COMPLETIONS, {
         method: "POST",
+        timeoutMs: 0,
         signal: abortController.signal,
         headers: {
           "Content-Type": "application/json",
