@@ -4,6 +4,7 @@
   "description": "`demo/chat_v2` is the browser-based DeepAnalyze demo. It includes the backend API, the workspace/file layer, the frontend UI, and both local and Docker execution modes.",
   "main": "index.js",
   "scripts": {
+    "check": "npm --prefix frontend run check",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
