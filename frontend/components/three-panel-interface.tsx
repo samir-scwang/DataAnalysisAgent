@@ -1358,24 +1358,33 @@ export function ThreePanelInterface() {
 
   const clearChat = useCallback(() => {
     if (isTyping) {
-      toast({ description: "??????????", variant: "destructive" });
+      toast({
+        description:
+          uiLanguage === "zh"
+            ? "正在生成中，无法清空聊天"
+            : "Cannot clear chat while generation is running.",
+        variant: "destructive",
+      });
       return;
     }
     setMessages([createWelcomeMessage()]);
-    toast({ description: "?????" });
-  }, [isTyping, toast]);
+    toast({
+      description: uiLanguage === "zh" ? "已清空聊天" : "Chat cleared",
+    });
+  }, [isTyping, toast, uiLanguage]);
 
   const handleCreateSession = useCallback(async () => {
     try {
       const created = await createSession();
       setSessionId(created.session.id);
       toast({
-        description: uiLanguage === "zh" ? "?????" : "Session created",
+        description: uiLanguage === "zh" ? "会话已创建" : "Session created",
       });
     } catch (error) {
       console.error("Failed to create session:", error);
       toast({
-        description: uiLanguage === "zh" ? "??????" : "Failed to create session",
+        description:
+          uiLanguage === "zh" ? "创建会话失败" : "Failed to create session",
         variant: "destructive",
       });
     }
@@ -1384,7 +1393,7 @@ export function ThreePanelInterface() {
   const handleRenameSession = useCallback(
     async (session: SessionSummary) => {
       const nextName = window.prompt(
-        uiLanguage === "zh" ? "???????" : "Enter a session name",
+        uiLanguage === "zh" ? "请输入会话名称" : "Enter a session name",
         session.name || ""
       );
       if (nextName === null) return;
@@ -1407,7 +1416,8 @@ export function ThreePanelInterface() {
       } catch (error) {
         console.error("Failed to rename session:", error);
         toast({
-          description: uiLanguage === "zh" ? "?????" : "Failed to rename session",
+          description:
+            uiLanguage === "zh" ? "重命名会话失败" : "Failed to rename session",
           variant: "destructive",
         });
       }
@@ -1422,7 +1432,7 @@ export function ThreePanelInterface() {
         toast({
           description:
             uiLanguage === "zh"
-              ? "??????????????"
+              ? "生成中无法删除当前会话"
               : "Cannot delete the active session while generation is running.",
           variant: "destructive",
         });
@@ -1430,7 +1440,7 @@ export function ThreePanelInterface() {
       }
       const confirmed = window.confirm(
         uiLanguage === "zh"
-          ? "???????????????????????? workspace ???"
+          ? "删除此会话？其聊天记录与工作区文件将被移除。"
           : "Delete this session? Its chat history and workspace files will be removed."
       );
       if (!confirmed) return;
@@ -1454,18 +1464,24 @@ export function ThreePanelInterface() {
           }
         }
         toast({
-          description: uiLanguage === "zh" ? "?????" : "Session deleted",
+          description: uiLanguage === "zh" ? "会话已删除" : "Session deleted",
         });
       } catch (error) {
         console.error("Failed to delete session:", error);
         toast({
-          description: uiLanguage === "zh" ? "??????" : "Failed to delete session",
+          description:
+            uiLanguage === "zh" ? "删除会话失败" : "Failed to delete session",
           variant: "destructive",
         });
       }
     },
     [createSession, isTyping, sessionId, sessions, toast, uiLanguage]
   );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.documentElement.lang = uiLanguage === "zh" ? "zh-CN" : "en";
+  }, [uiLanguage]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -2363,7 +2379,8 @@ export function ThreePanelInterface() {
               <span className="font-medium">代码生成文件</span>
             </div>
             <button
-              className="text-red-600 hover:text-red-700 p-1 rounded hover:bg-red-50 dark:hover:bg-red-950/20"
+              type="button"
+              className="text-red-600 hover:text-red-700 p-1 rounded hover:bg-red-50 dark:hover:bg-red-950/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
               aria-label="删除生成文件夹"
               title="删除生成文件夹"
               onClick={(e) => {
@@ -2376,8 +2393,9 @@ export function ThreePanelInterface() {
             </button>
           </div>
         )}
-        <div
-          className={`flex items-center justify-between rounded px-2 py-1 transition-colors ${
+        <button
+          type="button"
+          className={`flex w-full items-center justify-between rounded px-2 py-1 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
             data.id === selectedWorkspacePath
               ? "bg-blue-50 ring-1 ring-blue-200 dark:bg-blue-950/30 dark:ring-blue-800"
               : "hover:bg-gray-50 dark:hover:bg-gray-900"
@@ -2511,7 +2529,7 @@ export function ThreePanelInterface() {
             )}
           </div>
           {/* 行尾不再展示下载/删除按钮。双击/点击行为保持不变；右键菜单提供下载/删除。*/}
-        </div>
+        </button>
       </div>
     );
   };
@@ -4485,7 +4503,7 @@ export function ThreePanelInterface() {
               <button
                 key={table.table_name || table.title}
                 type="button"
-                className="flex w-full items-center justify-between rounded-xl border border-gray-200 dark:border-gray-800 px-3 py-2 text-left hover:bg-gray-50 dark:hover:bg-gray-900/60"
+                className="flex w-full items-center justify-between rounded-xl border border-gray-200 dark:border-gray-800 px-3 py-2 text-left hover:bg-gray-50 dark:hover:bg-gray-900/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                 onClick={() =>
                   table.table_name && handlePreviewTableSelect(table.table_name)
                 }
@@ -5516,10 +5534,12 @@ export function ThreePanelInterface() {
     <AlertDialog>
       <AlertDialogTrigger asChild>
         <Button
+          type="button"
           variant="outline"
           size="sm"
           className={buttonClassName}
           title={uiLanguage === "zh" ? "清空聊天" : "Clear Chat"}
+          aria-label={uiLanguage === "zh" ? "清空聊天" : "Clear chat"}
           disabled={isTyping}
         >
           <Eraser className="h-3.5 w-3.5" />
@@ -5577,11 +5597,13 @@ export function ThreePanelInterface() {
           ) : (
             <>
               <Button
+                type="button"
                 variant="ghost"
                 size="sm"
                 onClick={() => fileInputRef.current?.click()}
                 className="h-10 w-10 p-0 rounded-full text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
                 title={uiLanguage === "zh" ? "\u4e0a\u4f20\u6587\u4ef6" : "Upload Files"}
+                aria-label={uiLanguage === "zh" ? "上传文件" : "Upload files"}
               >
                 <Paperclip className="h-4 w-4" />
               </Button>
@@ -5610,11 +5632,13 @@ export function ThreePanelInterface() {
             {stacked && (
               <div className="flex items-center gap-2">
                 <Button
+                  type="button"
                   variant="ghost"
                   size="sm"
                   onClick={() => fileInputRef.current?.click()}
                   className="h-10 w-10 p-0 rounded-full text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
                   title={uiLanguage === "zh" ? "\u4e0a\u4f20\u6587\u4ef6" : "Upload Files"}
+                  aria-label={uiLanguage === "zh" ? "上传文件" : "Upload files"}
                 >
                   <Paperclip className="h-4 w-4" />
                 </Button>
@@ -5739,7 +5763,7 @@ export function ThreePanelInterface() {
                             <div className="flex items-start justify-between gap-2">
                               <button
                                 type="button"
-                                className="min-w-0 flex-1 text-left"
+                                  className="min-w-0 flex-1 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                                 onClick={() => setSessionId(session.id)}
                               >
                                 <div className="flex items-center gap-2">
@@ -5755,19 +5779,23 @@ export function ThreePanelInterface() {
                               </button>
                               <div className="flex items-center gap-1">
                                 <Button
+                                  type="button"
                                   variant="ghost"
                                   size="sm"
                                   className="h-8 w-8 p-0 rounded-full"
                                   title={textLabels.renameSession}
+                                  aria-label={textLabels.renameSession}
                                   onClick={() => void handleRenameSession(session)}
                                 >
                                   <Edit className="h-3.5 w-3.5" />
                                 </Button>
                                 <Button
+                                  type="button"
                                   variant="ghost"
                                   size="sm"
                                   className="h-8 w-8 p-0 rounded-full text-red-600 hover:text-red-700"
                                   title={textLabels.deleteSession}
+                                  aria-label={textLabels.deleteSession}
                                   onClick={() => void handleDeleteSession(session.id)}
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
@@ -6154,7 +6182,7 @@ export function ThreePanelInterface() {
                         return (
                           <button
                             key={`${file.path || file.name}-${index}`}
-                            className={`group text-left rounded-2xl border p-2 transition-all hover:-translate-y-0.5 hover:shadow-md ${getFileAccentClasses(file)} ${selectedWorkspacePath === file.path ? "ring-2 ring-blue-300 dark:ring-blue-800" : ""}`}
+                            className={`group text-left rounded-2xl border p-2 transition-all hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${getFileAccentClasses(file)} ${selectedWorkspacePath === file.path ? "ring-2 ring-blue-300 dark:ring-blue-800" : ""}`}
                             onClick={() => {
                               setSelectedWorkspacePath(file.path);
                               openPreview(file);
@@ -6241,7 +6269,24 @@ export function ThreePanelInterface() {
                 if (leftPanelCollapsed) panel.expand();
                 else panel.collapse();
               }}
-              title={leftPanelCollapsed ? (uiLanguage === "zh" ? "展开左栏" : "Expand left") : (uiLanguage === "zh" ? "收起左栏" : "Collapse left")}
+              title={
+                leftPanelCollapsed
+                  ? uiLanguage === "zh"
+                    ? "展开左栏"
+                    : "Expand left"
+                  : uiLanguage === "zh"
+                    ? "收起左栏"
+                    : "Collapse left"
+              }
+              aria-label={
+                leftPanelCollapsed
+                  ? uiLanguage === "zh"
+                    ? "展开左栏"
+                    : "Expand left panel"
+                  : uiLanguage === "zh"
+                    ? "收起左栏"
+                    : "Collapse left panel"
+              }
             >
               {leftPanelCollapsed ? (
                 <ChevronRight className="h-4 w-4" />
@@ -6337,6 +6382,7 @@ export function ThreePanelInterface() {
                     </div>
                   ) : (
                     <Button
+                      type="button"
                       variant="outline"
                       size="sm"
                       className="h-8 rounded-full"
@@ -6348,6 +6394,7 @@ export function ThreePanelInterface() {
                   )}
                   {auth.user && (
                     <Button
+                      type="button"
                       variant="ghost"
                       size="sm"
                       className="h-8 rounded-full px-3 text-xs"
@@ -6363,6 +6410,7 @@ export function ThreePanelInterface() {
                     </Button>
                   )}
                   <Button
+                    type="button"
                     variant="outline"
                     size="sm"
                     className="h-8 rounded-full"
@@ -6373,10 +6421,16 @@ export function ThreePanelInterface() {
                     {uiLanguage === "zh" ? "代码工作台" : "Code Lab"}
                   </Button>
                   <Button
+                    type="button"
                     variant="ghost"
                     size="sm"
                     onClick={toggleTheme}
                     className="h-8 w-8 p-0 rounded-full"
+                    aria-label={
+                      uiLanguage === "zh"
+                        ? "切换主题（浅色/深色）"
+                        : "Toggle theme (light/dark)"
+                    }
                   >
                     {mounted ? (
                       isDarkMode ? (
@@ -6409,11 +6463,13 @@ export function ThreePanelInterface() {
               <div className="relative z-10 p-4 border-t border-gray-200 dark:border-gray-800 shrink-0 bg-white/80 dark:bg-gray-950/80">
                 <div className="flex gap-3 items-end">
                   <Button
+                    type="button"
                     variant="ghost"
                     size="sm"
                     onClick={() => fileInputRef.current?.click()}
                     className="h-10 w-10 p-0 rounded-full text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
                     title={uiLanguage === "zh" ? "上传文件" : "Upload Files"}
+                    aria-label={uiLanguage === "zh" ? "上传文件" : "Upload files"}
                   >
                     <Paperclip className="h-4 w-4" />
                   </Button>
@@ -6493,6 +6549,15 @@ export function ThreePanelInterface() {
                   : uiLanguage === "zh"
                     ? "收起右栏"
                     : "Collapse right"
+              }
+              aria-label={
+                rightPanelCollapsed
+                  ? uiLanguage === "zh"
+                    ? "展开右栏"
+                    : "Expand right panel"
+                  : uiLanguage === "zh"
+                    ? "收起右栏"
+                    : "Collapse right panel"
               }
             >
               {rightPanelCollapsed ? (
