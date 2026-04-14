@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from .auth.exceptions import AuthAPIError
 from .db import close_database
+from .errors import AppError, new_request_id
 from .routers.auth import router as auth_router
 from .routers.chat import router as chat_router
 from .routers.export import router as export_router
@@ -42,12 +43,45 @@ def create_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        rid = request.headers.get("x-request-id") or new_request_id()
+        request.state.request_id = rid
+        response = await call_next(request)
+        response.headers.setdefault("x-request-id", rid)
+        return response
+
     @app.exception_handler(AuthAPIError)
     async def auth_api_error_handler(_: Request, exc: AuthAPIError):
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": {"code": exc.code, "message": exc.message}},
             headers=exc.headers,
+        )
+
+    @app.exception_handler(AppError)
+    async def app_error_handler(request: Request, exc: AppError):
+        rid = getattr(request.state, "request_id", None)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.to_payload(request_id=rid),
+            headers={"x-request-id": rid} if rid else None,
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_error_handler(request: Request, exc: Exception):
+        rid = getattr(request.state, "request_id", None)
+        payload = {
+            "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "服务内部错误。",
+                "request_id": rid,
+            }
+        }
+        return JSONResponse(
+            status_code=500,
+            content=payload,
+            headers={"x-request-id": rid} if rid else None,
         )
 
     app.include_router(workspace_router)

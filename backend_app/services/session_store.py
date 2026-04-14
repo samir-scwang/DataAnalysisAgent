@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from redis.asyncio import Redis
 
+from ..errors import AppError, map_exception
 from ..settings import settings
 
 
@@ -158,13 +159,16 @@ async def _build_session_summary(session_id: str, meta: dict[str, Any] | None = 
 
 
 async def list_sessions() -> list[dict[str, Any]]:
-    session_ids = await _redis().zrevrange(_sessions_zset_key(), 0, -1)
-    sessions: list[dict[str, Any]] = []
-    for session_id in session_ids:
-        session = await _build_session_summary(session_id)
-        if session is not None:
-            sessions.append(session)
-    return sessions
+    try:
+        session_ids = await _redis().zrevrange(_sessions_zset_key(), 0, -1)
+        sessions: list[dict[str, Any]] = []
+        for session_id in session_ids:
+            session = await _build_session_summary(session_id)
+            if session is not None:
+                sessions.append(session)
+        return sessions
+    except Exception as exc:
+        raise map_exception(exc, surface="sessions") from exc
 
 
 async def create_session(name: str = "") -> dict[str, Any]:
@@ -179,11 +183,14 @@ async def create_session(name: str = "") -> dict[str, Any]:
         "updated_at": str(now),
     }
     redis = _redis()
-    async with redis.pipeline(transaction=True) as pipe:
-        pipe.hset(_session_meta_key(session_id), mapping=meta)
-        pipe.set(_session_messages_key(session_id), _json_dumps(welcome))
-        pipe.zadd(_sessions_zset_key(), {session_id: now})
-        await pipe.execute()
+    try:
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.hset(_session_meta_key(session_id), mapping=meta)
+            pipe.set(_session_messages_key(session_id), _json_dumps(welcome))
+            pipe.zadd(_sessions_zset_key(), {session_id: now})
+            await pipe.execute()
+    except Exception as exc:
+        raise map_exception(exc, surface="sessions", session_id=session_id) from exc
     return {
         "session": {
             "id": session_id,
@@ -198,55 +205,70 @@ async def create_session(name: str = "") -> dict[str, Any]:
 
 
 async def get_session_detail(session_id: str) -> dict[str, Any] | None:
-    meta = await _read_meta(session_id)
-    if not meta:
-        return None
-    messages = await _read_messages(session_id)
-    return {
-        "session": await _build_session_summary(session_id, meta),
-        "messages": messages,
-    }
+    try:
+        meta = await _read_meta(session_id)
+        if not meta:
+            return None
+        messages = await _read_messages(session_id)
+        return {
+            "session": await _build_session_summary(session_id, meta),
+            "messages": messages,
+        }
+    except Exception as exc:
+        raise map_exception(exc, surface="sessions", session_id=session_id) from exc
 
 
 async def rename_session(session_id: str, name: str) -> dict[str, Any] | None:
-    meta = await _read_meta(session_id)
-    if not meta:
-        return None
-    clean_name = (name or "").strip() or DEFAULT_SESSION_NAME
-    now = _now_ms()
-    redis = _redis()
-    async with redis.pipeline(transaction=True) as pipe:
-        pipe.hset(_session_meta_key(session_id), mapping={"name": clean_name, "updated_at": str(now)})
-        pipe.zadd(_sessions_zset_key(), {session_id: now})
-        await pipe.execute()
-    updated_meta = await _read_meta(session_id)
-    return await _build_session_summary(session_id, updated_meta)
+    try:
+        meta = await _read_meta(session_id)
+        if not meta:
+            return None
+        clean_name = (name or "").strip() or DEFAULT_SESSION_NAME
+        now = _now_ms()
+        redis = _redis()
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.hset(
+                _session_meta_key(session_id),
+                mapping={"name": clean_name, "updated_at": str(now)},
+            )
+            pipe.zadd(_sessions_zset_key(), {session_id: now})
+            await pipe.execute()
+        updated_meta = await _read_meta(session_id)
+        return await _build_session_summary(session_id, updated_meta)
+    except Exception as exc:
+        raise map_exception(exc, surface="sessions", session_id=session_id) from exc
 
 
 async def save_session_messages(session_id: str, messages: list[dict[str, Any]] | None) -> dict[str, Any] | None:
-    meta = await _read_meta(session_id)
-    if not meta:
-        return None
-    normalized = _safe_messages(messages)
-    if not normalized:
-        normalized = [_default_welcome_message()]
-    current_name = str(meta.get("name") or DEFAULT_SESSION_NAME)
-    auto_name = current_name
-    if current_name == DEFAULT_SESSION_NAME:
-        auto_name = _default_name_from_messages(normalized, current_name)
-    now = _now_ms()
-    redis = _redis()
-    async with redis.pipeline(transaction=True) as pipe:
-        pipe.set(_session_messages_key(session_id), _json_dumps(normalized))
-        pipe.hset(_session_meta_key(session_id), mapping={"name": auto_name, "updated_at": str(now)})
-        pipe.zadd(_sessions_zset_key(), {session_id: now})
-        await pipe.execute()
-    detail = await get_session_detail(session_id)
-    return detail
+    try:
+        meta = await _read_meta(session_id)
+        if not meta:
+            return None
+        normalized = _safe_messages(messages)
+        if not normalized:
+            normalized = [_default_welcome_message()]
+        current_name = str(meta.get("name") or DEFAULT_SESSION_NAME)
+        auto_name = current_name
+        if current_name == DEFAULT_SESSION_NAME:
+            auto_name = _default_name_from_messages(normalized, current_name)
+        now = _now_ms()
+        redis = _redis()
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.set(_session_messages_key(session_id), _json_dumps(normalized))
+            pipe.hset(_session_meta_key(session_id), mapping={"name": auto_name, "updated_at": str(now)})
+            pipe.zadd(_sessions_zset_key(), {session_id: now})
+            await pipe.execute()
+        detail = await get_session_detail(session_id)
+        return detail
+    except Exception as exc:
+        raise map_exception(exc, surface="sessions", session_id=session_id) from exc
 
 
 async def delete_session(session_id: str) -> bool:
-    redis = _redis()
-    deleted = await redis.delete(_session_meta_key(session_id), _session_messages_key(session_id))
-    await redis.zrem(_sessions_zset_key(), session_id)
-    return bool(deleted)
+    try:
+        redis = _redis()
+        deleted = await redis.delete(_session_meta_key(session_id), _session_messages_key(session_id))
+        await redis.zrem(_sessions_zset_key(), session_id)
+        return bool(deleted)
+    except Exception as exc:
+        raise map_exception(exc, surface="sessions", session_id=session_id) from exc
