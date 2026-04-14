@@ -33,14 +33,61 @@ def _run_docker_command(
     check: bool = True,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["docker", *args],
-        check=check,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
+    try:
+        return subprocess.run(
+            ["docker", *args],
+            check=check,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "Docker CLI not found. Install Docker (or Docker Desktop) and ensure `docker` is in PATH."
+        ) from exc
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _docker_preflight() -> None:
+    if not settings.use_docker_execution:
+        return
+
+    # Verify Docker daemon connectivity early to avoid an opaque error chain later.
+    completed = _run_docker_command(["info"], check=False, timeout=10)
+    if completed.returncode != 0:
+        details = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()
+        if details:
+            details = "\n\n" + details
+        raise RuntimeError(
+            "Docker is enabled for execution but the Docker daemon is not reachable.\n\n"
+            "Self-fix:\n"
+            "- Start Docker Desktop (or the Docker daemon) and retry.\n"
+            "- Verify with: `docker info`\n"
+            f"{details}"
+        )
+
+    if _image_exists(settings.docker_image):
+        return
+
+    dockerfile_path = _repo_root() / "Dockerfile.exec"
+    build_hint = f"docker build -t {settings.docker_image} -f Dockerfile.exec ."
+    if dockerfile_path.exists():
+        raise RuntimeError(
+            "Docker image not found for docker execution.\n\n"
+            "Self-fix (from repo root):\n"
+            f"- `{build_hint}`\n\n"
+            "Then restart the backend."
+        )
+    raise RuntimeError(
+        "Docker image not found for docker execution.\n\n"
+        "Self-fix:\n"
+        f"- Build or pull the image: `{settings.docker_image}`\n\n"
+        "Then restart the backend."
     )
 
 
@@ -137,7 +184,12 @@ def _cleanup_idle_session_containers(now: float | None = None) -> None:
 
 
 def ensure_execution_backend_ready(session_id: str | None = None) -> None:
-    if not settings.use_docker_execution or not session_id:
+    if not settings.use_docker_execution:
+        return
+
+    _docker_preflight()
+
+    if not session_id:
         return
 
     workspace_root = _workspace_root()
@@ -164,12 +216,6 @@ def ensure_execution_backend_ready(session_id: str | None = None) -> None:
                 started_by_app=True,
             )
             return
-
-        if not _image_exists(settings.docker_image):
-            raise RuntimeError(
-                "Docker image not found. Build it first with "
-                "`docker build -t deepanalyze-chat-exec:latest -f Dockerfile.exec .`"
-            )
 
         _run_docker_command(
             [
