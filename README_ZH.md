@@ -206,3 +206,8 @@ PDF 导出依赖：
 - `Dockerfile.exec`：执行镜像定义
 - `workspace/`：按 session 隔离的工作区
 - `logs/`：运行日志
+
+## 扩展点索引（新成员从这里开始）
+
+- 后端服务层扩展点：`backend_app/services/README.md`
+- 前端三栏大组件扩展点：`frontend/components/README.md`
