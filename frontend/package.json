@@ -6,7 +6,9 @@
     "postinstall": "node scripts/setup-monaco.js",
     "build": "next build --webpack",
     "dev": "next dev --webpack",
-    "lint": "node -e \"console.log('No frontend lint configured; use npm run build as the frontend check.')\"",
+    "lint": "next lint",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "check": "npm run typecheck && npm run lint",
     "start": "next start"
   },
   "dependencies": {

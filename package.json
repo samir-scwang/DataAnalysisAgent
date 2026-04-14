@@ -6,8 +6,9 @@
   "scripts": {
     "test": "uv run pytest",
     "test:py": "uv run pytest",
-    "check:frontend": "npm --prefix frontend run build",
-    "build:frontend": "npm --prefix frontend run build"
+    "check:frontend": "npm --prefix frontend run check",
+    "build:frontend": "npm --prefix frontend run build",
+    "check": "uv run pytest && npm --prefix frontend run check"
   },
   "keywords": [],
   "author": "",
