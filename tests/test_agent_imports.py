@@ -10,6 +10,7 @@ def test_agent_modules_import_smoke() -> None:
     import backend_app.agent.streaming as streaming
 
     assert agent.create_agent is factory.create_agent
+    assert agent.create_chat_agent is factory.create_chat_agent
     assert backends.build_checkpointer is not None
     assert runtime_context.RuntimeContext is not None
     assert graph_config.GraphConfig is not None

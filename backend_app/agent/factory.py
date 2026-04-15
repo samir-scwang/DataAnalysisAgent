@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from backend_app.settings import Settings, settings as global_settings
 
@@ -37,4 +39,122 @@ def create_agent(
     streaming = StreamingConfig(mode=active_settings.agent_streaming_mode if active_settings.agent_streaming_mode else "events")
     checkpointer = build_checkpointer(active_settings)
     return AgentRuntime(context=context, graph=graph, streaming=streaming, checkpointer=checkpointer)
+
+
+def _default_skills_dirs() -> list[str]:
+    # Repository-local skills (Codex/OMX skills) are a good default for dev.
+    root = Path(__file__).resolve().parents[2]
+    candidate = root / ".codex" / "skills"
+    if candidate.exists():
+        return [str(candidate)]
+    return []
+
+
+def build_chat_model(*, provider: str, model: str, api_base: str, api_key: str, temperature: float) -> Any:
+    """
+    Minimal multi-provider model factory.
+
+    The legacy chat service supports {local, heywhale, custom}; we keep the same
+    provider vocabulary for migration safety.
+    """
+    from langchain_openai import ChatOpenAI
+
+    normalized_provider = (provider or "").strip().lower() or "local"
+    if normalized_provider not in {"local", "heywhale", "custom"}:
+        normalized_provider = "local"
+
+    # ChatOpenAI uses OPENAI-compatible Chat Completions APIs.
+    # - local: uses settings.api_base with dummy key upstream expects.
+    # - heywhale/custom: caller supplies base/key (validated upstream).
+    return ChatOpenAI(
+        model=str(model or "").strip() or "gpt-4o-mini",
+        base_url=str(api_base or "").strip() or None,
+        api_key=str(api_key or "").strip() or None,
+        temperature=float(temperature) if temperature is not None else 0.4,
+    )
+
+
+def create_chat_agent(
+    ctx: Any,
+    *,
+    active_settings: Settings = global_settings,
+    model: Any | None = None,
+    system_prompt: str | None = None,
+    skills: list[str] | None = None,
+    tools: list[Any] | None = None,
+    backend: Any | None = None,
+    store: Any | None = None,
+    checkpointer: Any | None = None,
+) -> Any:
+    """
+    Deep Agents factory for the chat runtime.
+
+    Compat goals:
+    - Accepts the new services RuntimeContext (preferred) or any object that
+      exposes `.runtime.{provider,model,api_base,api_key,temperature}` plus
+      `.thread_id` and `.workspace_root`.
+    - Keeps old multi-provider vocabulary unchanged.
+    """
+    from deepagents import FilesystemBackend, create_deep_agent
+    from langchain_core.tools import tool
+    from langgraph.store.memory import InMemoryStore
+
+    runtime = getattr(ctx, "runtime", None)
+    if runtime is None:
+        raise TypeError("create_chat_agent(ctx) requires ctx.runtime")
+
+    workspace_root = getattr(ctx, "workspace_root", None)
+    if workspace_root is None:
+        # Fall back to configured workspace base dir for non-service contexts.
+        workspace_root = Path(active_settings.workspace_base_dir).resolve()
+
+    if backend is None:
+        backend = FilesystemBackend(root_dir=str(workspace_root), virtual_mode=True)
+
+    if store is None:
+        store = InMemoryStore()
+
+    if checkpointer is None:
+        handle = build_checkpointer(active_settings)
+        checkpointer = handle.checkpointer
+
+    if model is None:
+        model = build_chat_model(
+            provider=getattr(runtime, "provider", "local"),
+            model=getattr(runtime, "model", ""),
+            api_base=getattr(runtime, "api_base", ""),
+            api_key=getattr(runtime, "api_key", ""),
+            temperature=getattr(runtime, "temperature", 0.4),
+        )
+
+    if system_prompt is None:
+        system_prompt = (
+            "You are DeepAnalyze Chat_v2, a helpful assistant. "
+            "Be concise, correct, and use tools when appropriate."
+        )
+
+    if skills is None:
+        skills = _default_skills_dirs()
+
+    @tool
+    def get_runtime_identity() -> str:
+        """Return a short runtime identity string for debugging."""
+        thread_id = getattr(ctx, "thread_id", "") or ""
+        provider = str(getattr(runtime, "provider", "") or "")
+        return f"thread_id={thread_id} provider={provider}"
+
+    extra_tools: list[Any] = [get_runtime_identity]
+    if tools:
+        extra_tools.extend(list(tools))
+
+    return create_deep_agent(
+        name="deepanalyze-chat-v2",
+        model=model,
+        tools=extra_tools,
+        system_prompt=system_prompt,
+        backend=backend,
+        skills=skills,
+        store=store,
+        checkpointer=checkpointer,
+    )
 
