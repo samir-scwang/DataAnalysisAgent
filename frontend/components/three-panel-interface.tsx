@@ -54,9 +54,11 @@ import {
   renameSessionForWorkspace,
   saveSessionMessagesForWorkspace,
   withWorkspaceScopeParams,
+  type CommandHistoryEvent,
 } from "@/lib/workspaces";
 import { WorkspaceSwitcher } from "@/components/workspace-switcher";
 import { CommandHistoryTimeline } from "@/components/command-history-timeline";
+import { parseChatStreamLine } from "@/lib/agent-stream";
 import {
   Dialog,
   DialogContent,
@@ -1372,6 +1374,58 @@ export function ThreePanelInterface() {
   );
 
   const commandHistory = useCommandHistory(selectedWorkspaceId, sessionId, messages);
+
+  const agentEventsEnabled = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    const urlFlag = searchParams?.get("agent_events");
+    if (urlFlag === "1" || urlFlag === "true") return true;
+    const stored = localStorage.getItem("deepanalyze.agentEvents");
+    return stored === "1" || stored === "true";
+  }, [searchParams]);
+
+  const [ephemeralCommandEvents, setEphemeralCommandEvents] = useState<CommandHistoryEvent[]>([]);
+  const ephemeralCommandEventsRef = useRef<CommandHistoryEvent[]>([]);
+
+  const upsertEphemeralCommandEvent = useCallback((event: CommandHistoryEvent) => {
+    const current = ephemeralCommandEventsRef.current;
+    const idx = current.findIndex((e) => e.event_id === event.event_id);
+    if (idx >= 0) {
+      const next = [...current];
+      next[idx] = { ...next[idx], ...event };
+      ephemeralCommandEventsRef.current = next;
+      setEphemeralCommandEvents(next);
+      return;
+    }
+    const next = [...current, event];
+    ephemeralCommandEventsRef.current = next;
+    setEphemeralCommandEvents(next);
+  }, []);
+
+  const mergedCommandHistoryEntries = useMemo(() => {
+    const byId = new Map<string, CommandHistoryEvent>();
+    for (const e of commandHistory.entries) byId.set(e.event_id, e);
+    for (const e of ephemeralCommandEvents) byId.set(e.event_id, e);
+    return Array.from(byId.values()).sort((a, b) => {
+      const left = new Date(a.started_at || 0).getTime();
+      const right = new Date(b.started_at || 0).getTime();
+      return left - right;
+    });
+  }, [commandHistory.entries, ephemeralCommandEvents]);
+
+  const sendApprovalShortcut = useCallback(
+    async (action: "approve" | "reject") => {
+      const text = action === "approve" ? (uiLanguage === "zh" ? "批准" : "approve") : uiLanguage === "zh" ? "拒绝" : "reject";
+      setInputValue(text);
+      await new Promise<void>((resolve) => {
+        if (typeof window === "undefined") return resolve();
+        window.requestAnimationFrame(() => resolve());
+      });
+      await handleSendMessage();
+    },
+    // handleSendMessage is defined later but is stable enough for user interaction;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [uiLanguage]
+  );
 
   const scrollToBottom = useCallback((force: boolean = false) => {
     const now = Date.now();
@@ -5842,32 +5896,98 @@ export function ThreePanelInterface() {
         buffer = lines.pop() || "";
 
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          if (trimmed === "data: [DONE]") continue;
+          const parsed = parseChatStreamLine(line);
+          if (parsed.type === "text_delta") {
+            accumulatedMessage += parsed.delta;
+            aiPendingContentRef.current = accumulatedMessage;
+            continue;
+          }
 
-          try {
-            const json = JSON.parse(trimmed);
-            const deltaContent = json.choices?.[0]?.delta?.content;
-
-            if (deltaContent) {
-              accumulatedMessage += deltaContent;
-              // 仅更新 pending，不直接刷新 UI
-              aiPendingContentRef.current = accumulatedMessage;
+          if (parsed.type === "agent_event" && agentEventsEnabled) {
+            const ev = parsed.event;
+            const startedAt = ev.ts || new Date().toISOString();
+            if (ev.kind === "tool") {
+              upsertEphemeralCommandEvent({
+                event_id: `agent-tool-${ev.id}`,
+                event_type: "agent_tool",
+                command_kind: "tool",
+                command_text: ev.summary || ev.name,
+                status: ev.status === "failed" ? "failed" : ev.status === "completed" ? "completed" : "running",
+                started_at: startedAt,
+                finished_at: ev.status && ev.status !== "started" ? startedAt : null,
+                metadata_json: JSON.stringify(ev),
+              });
+            } else if (ev.kind === "subagent") {
+              upsertEphemeralCommandEvent({
+                event_id: `agent-subagent-${ev.id}`,
+                event_type: "agent_subagent",
+                command_kind: "subagent",
+                command_text: ev.summary || ev.name,
+                status: ev.status === "failed" ? "failed" : ev.status === "completed" ? "completed" : "running",
+                started_at: startedAt,
+                finished_at: ev.status && ev.status !== "started" ? startedAt : null,
+                metadata_json: JSON.stringify(ev),
+              });
+            } else if (ev.kind === "approval") {
+              upsertEphemeralCommandEvent({
+                event_id: `agent-approval-${ev.id}`,
+                event_type: "agent_approval",
+                command_kind: "approval",
+                command_text: ev.title || "approval",
+                status: ev.status,
+                started_at: startedAt,
+                finished_at: ev.status === "pending" ? null : startedAt,
+                metadata_json: JSON.stringify({ ...ev, prompt: ev.prompt }),
+              });
             }
-          } catch (e) {
-            console.warn("JSON parse error for line:", trimmed, e);
           }
         }
       }
 
       if (buffer.trim()) {
         try {
-          const json = JSON.parse(buffer.trim());
-          const deltaContent = json.choices?.[0]?.delta?.content;
-          if (deltaContent) {
-            accumulatedMessage += deltaContent;
+          const parsed = parseChatStreamLine(buffer.trim());
+          if (parsed.type === "text_delta") {
+            accumulatedMessage += parsed.delta;
             aiPendingContentRef.current = accumulatedMessage;
+          } else if (parsed.type === "agent_event" && agentEventsEnabled) {
+            // Flush last-line events too (same mapping as above, simplified).
+            const ev = parsed.event;
+            const startedAt = ev.ts || new Date().toISOString();
+            if (ev.kind === "tool") {
+              upsertEphemeralCommandEvent({
+                event_id: `agent-tool-${ev.id}`,
+                event_type: "agent_tool",
+                command_kind: "tool",
+                command_text: ev.summary || ev.name,
+                status: ev.status === "failed" ? "failed" : ev.status === "completed" ? "completed" : "running",
+                started_at: startedAt,
+                finished_at: ev.status && ev.status !== "started" ? startedAt : null,
+                metadata_json: JSON.stringify(ev),
+              });
+            } else if (ev.kind === "subagent") {
+              upsertEphemeralCommandEvent({
+                event_id: `agent-subagent-${ev.id}`,
+                event_type: "agent_subagent",
+                command_kind: "subagent",
+                command_text: ev.summary || ev.name,
+                status: ev.status === "failed" ? "failed" : ev.status === "completed" ? "completed" : "running",
+                started_at: startedAt,
+                finished_at: ev.status && ev.status !== "started" ? startedAt : null,
+                metadata_json: JSON.stringify(ev),
+              });
+            } else if (ev.kind === "approval") {
+              upsertEphemeralCommandEvent({
+                event_id: `agent-approval-${ev.id}`,
+                event_type: "agent_approval",
+                command_kind: "approval",
+                command_text: ev.title || "approval",
+                status: ev.status,
+                started_at: startedAt,
+                finished_at: ev.status === "pending" ? null : startedAt,
+                metadata_json: JSON.stringify({ ...ev, prompt: ev.prompt }),
+              });
+            }
           }
         } catch (e) { }
       }
@@ -6945,6 +7065,18 @@ export function ThreePanelInterface() {
                 onScroll={handleMessagesScroll}
                 className="relative z-10 flex-1 min-h-0 min-w-0 overflow-y-scroll overflow-x-hidden px-4 py-4 pr-5 space-y-6 scrollbar-auto"
               >
+                <CommandHistoryTimeline
+                  entries={mergedCommandHistoryEntries}
+                  loading={commandHistory.loading}
+                  source={commandHistory.source}
+                  uiLanguage={uiLanguage}
+                  onApprovalAction={(entry, action) => {
+                    if (!agentEventsEnabled) return;
+                    // Minimal HITL loop: send a short approve/reject utterance.
+                    // Backend integration can later map this to a real resume API.
+                    void sendApprovalShortcut(action);
+                  }}
+                />
                 {renderedMessages}
                 {/* 加载气泡已移除，改为仅按钮态提示 */}
                 <div ref={messagesEndRef} />

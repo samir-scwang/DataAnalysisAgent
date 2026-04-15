@@ -19,6 +19,7 @@ interface CommandHistoryTimelineProps {
   loading?: boolean;
   source?: "structured" | "derived" | "empty";
   uiLanguage: "en" | "zh";
+  onApprovalAction?: (event: CommandHistoryEvent, action: "approve" | "reject") => void;
 }
 
 function formatWhen(value?: string | null) {
@@ -35,9 +36,26 @@ function statusVariant(entry: CommandHistoryEvent) {
 }
 
 function entryIcon(entry: CommandHistoryEvent) {
+  if (entry.command_kind === "approval") return SparklesIcon;
   if (entry.command_kind === "pip") return Package;
   if (entry.generated_file_relpath || entry.event_type === "script_generated") return FileCode2;
   return Terminal;
+}
+
+function SparklesIcon(props: { className?: string }) {
+  // Lazy import avoidance: just render Terminal-ish fallback via lucide if needed.
+  // We keep this as a tiny component to avoid changing existing import lists broadly.
+  return <Terminal {...props} />;
+}
+
+function tryParseMetadata(entry: CommandHistoryEvent): Record<string, unknown> | null {
+  if (!entry.metadata_json) return null;
+  try {
+    const parsed = JSON.parse(entry.metadata_json);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function CommandHistoryTimeline({
@@ -45,6 +63,7 @@ export function CommandHistoryTimeline({
   loading = false,
   source = "empty",
   uiLanguage,
+  onApprovalAction,
 }: CommandHistoryTimelineProps) {
   const [expanded, setExpanded] = useState(true);
   const copy = useMemo(
@@ -64,6 +83,9 @@ export function CommandHistoryTimeline({
       stdout: uiLanguage === "zh" ? "输出摘录" : "Stdout excerpt",
       stderr: uiLanguage === "zh" ? "错误摘录" : "Stderr excerpt",
       generated: uiLanguage === "zh" ? "生成脚本" : "Generated script",
+      approval: uiLanguage === "zh" ? "需要审批" : "Approval required",
+      approve: uiLanguage === "zh" ? "批准" : "Approve",
+      reject: uiLanguage === "zh" ? "拒绝" : "Reject",
     }),
     [uiLanguage]
   );
@@ -101,6 +123,11 @@ export function CommandHistoryTimeline({
           ) : entries.length ? (
             entries.map((entry) => {
               const Icon = entryIcon(entry);
+              const meta = tryParseMetadata(entry);
+              const approvalPrompt =
+                entry.command_kind === "approval" && meta && typeof meta.prompt === "string"
+                  ? (meta.prompt as string)
+                  : null;
               return (
                 <div
                   key={entry.event_id}
@@ -120,6 +147,32 @@ export function CommandHistoryTimeline({
                   <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-xl bg-black px-3 py-2 text-[11px] text-white dark:bg-black/80">
                     {entry.command_text || "(no command text)"}
                   </pre>
+                  {entry.command_kind === "approval" && approvalPrompt ? (
+                    <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                      <div className="mb-1 font-medium">{copy.approval}</div>
+                      <div className="whitespace-pre-wrap break-words">{approvalPrompt}</div>
+                      {onApprovalAction ? (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => onApprovalAction(entry, "approve")}
+                          >
+                            {copy.approve}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => onApprovalAction(entry, "reject")}
+                          >
+                            {copy.reject}
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {entry.generated_file_relpath ? (
                     <div className="mt-2 text-xs text-emerald-700 dark:text-emerald-300">
                       {copy.generated}: {entry.generated_file_relpath}
