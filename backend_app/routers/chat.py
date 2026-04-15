@@ -8,7 +8,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from ..errors import format_user_stream_error, map_exception
-from ..services.chat import bot_stream, build_chat_runtime_config, request_stop
+from ..services.agent_chat import resolve_agent_runtime_context_for_chat
+from ..services.chat import build_chat_runtime_config, chat_stream, request_stop
 from ..services.execution import execute_code_safe
 from ..services.workspace_paths import resolve_workspace_dir_for_writes
 from ..settings import settings
@@ -95,18 +96,21 @@ async def chat(request: Request, body: dict = Body(...)):
         runtime_config = build_chat_runtime_config(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    agent_runtime_context = await resolve_agent_runtime_context_for_chat(request, body)
 
     request_id = getattr(request.state, "request_id", None)
 
     def generate():
         try:
-            for delta_content in bot_stream(
+            for delta_content in chat_stream(
                 messages,
                 workspace,
                 session_id,
                 runtime_config,
                 workspace_id=workspace_id,
                 user_id=user_id,
+                payload=body,
+                agent_runtime_context=agent_runtime_context,
             ):
                 chunk = {
                     "id": "chatcmpl-stream",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 from copy import deepcopy
@@ -23,6 +24,7 @@ from .workspace_paths import resolve_workspace_dir_for_writes
 from ..settings import CHINESE_MATPLOTLIB_BOOTSTRAP, settings
 
 
+logger = logging.getLogger(__name__)
 client = openai.OpenAI(base_url=settings.api_base, api_key="dummy")
 _STOP_EVENTS: dict[str, threading.Event] = {}
 _STOP_EVENTS_LOCK = threading.Lock()
@@ -487,7 +489,6 @@ def bot_stream(
         while not finished:
             if stop_event.is_set():
                 break
-
             cur_res = ""
             last_chunk = None
             leading_chunks: list[str] = []
@@ -648,3 +649,56 @@ def bot_stream(
                 initial_workspace.update(Path(path).resolve() for path in new_files)
     finally:
         stop_event.clear()
+
+
+def chat_stream(
+    messages: list[dict[str, Any]],
+    workspace: list[str],
+    session_id: str = "default",
+    runtime_config: ChatRuntimeConfig | None = None,
+    *,
+    workspace_id: str | None = None,
+    user_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+    agent_runtime_context: Any | None = None,
+):
+    runtime_config = runtime_config or ChatRuntimeConfig()
+
+    from .agent_chat import agent_stream, is_agent_chat_enabled
+
+    if not is_agent_chat_enabled(payload):
+        yield from bot_stream(
+            messages,
+            workspace,
+            session_id,
+            runtime_config,
+            workspace_id=workspace_id,
+            user_id=user_id,
+        )
+        return
+
+    if agent_runtime_context is None:
+        yield from bot_stream(
+            messages,
+            workspace,
+            session_id,
+            runtime_config,
+            workspace_id=workspace_id,
+            user_id=user_id,
+        )
+        return
+
+    try:
+        yield from agent_stream(messages, runtime_context=agent_runtime_context)
+        return
+    except Exception:  # noqa: BLE001
+        logger.exception("agent chat path failed, falling back to legacy bot_stream")
+
+    yield from bot_stream(
+        messages,
+        workspace,
+        session_id,
+        runtime_config,
+        workspace_id=workspace_id,
+        user_id=user_id,
+    )

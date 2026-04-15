@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,29 @@ from httpx import ASGITransport, AsyncClient
 
 from backend_app.app import create_app
 from backend_app.db import init_models, reset_database_for_tests
+from backend_app.services import auth_rate_limit
 from backend_app.settings import settings
+
+
+class MemoryRateLimitClient:
+    def __init__(self) -> None:
+        self._values: dict[str, tuple[int, float | None]] = {}
+
+    async def incr(self, key: str) -> int:
+        value, expiry = self._values.get(key, (0, None))
+        if expiry is not None and expiry <= time.time():
+            value = 0
+            expiry = None
+        value += 1
+        self._values[key] = (value, expiry)
+        return value
+
+    async def expire(self, key: str, seconds: int) -> None:
+        value, _ = self._values.get(key, (0, None))
+        self._values[key] = (value, time.time() + seconds)
+
+    async def aclose(self) -> None:
+        return None
 
 
 @pytest.fixture()
@@ -21,13 +44,46 @@ async def client(tmp_path: Path):
 
     await reset_database_for_tests()
     await init_models()
+    auth_rate_limit.set_rate_limit_client_for_tests(MemoryRateLimitClient())
 
     app = create_app()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
         yield async_client
 
+    auth_rate_limit.set_rate_limit_client_for_tests(None)
     await reset_database_for_tests()
+
+
+async def _create_authenticated_workspace_session(client: AsyncClient) -> tuple[str, str, str]:
+    register_response = await client.post(
+        "/v1/auth/register",
+        headers={"x-forwarded-for": "10.0.0.9"},
+        json={
+            "username": "agent_user",
+            "email": "agent@example.com",
+            "password": "correct horse battery staple",
+        },
+    )
+    assert register_response.status_code == 201, register_response.text
+    token = register_response.json()["access_token"]
+
+    workspace_response = await client.post(
+        "/v1/workspaces",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"name": "Agent Workspace"},
+    )
+    assert workspace_response.status_code == 200, workspace_response.text
+    workspace_id = workspace_response.json()["workspace"]["workspace_id"]
+
+    session_response = await client.post(
+        f"/v1/workspaces/{workspace_id}/sessions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"name": "Agent Session"},
+    )
+    assert session_response.status_code == 200, session_response.text
+    session_id = session_response.json()["session"]["id"]
+    return token, workspace_id, session_id
 
 
 @pytest.mark.asyncio
@@ -142,14 +198,14 @@ async def test_execute_code_success_and_no_code_error(client: AsyncClient):
 async def test_chat_completions_stream_success(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    import backend_app.routers.chat as chat_router
+    import backend_app.services.chat as chat_service
 
     def _fake_bot_stream(messages, workspace, session_id="default", runtime_config=None, **kwargs):
         yield "<Answer>\n"
         yield "hello"
         yield "\n</Answer>\n"
 
-    monkeypatch.setattr(chat_router, "bot_stream", _fake_bot_stream)
+    monkeypatch.setattr(chat_service, "bot_stream", _fake_bot_stream)
 
     response = await client.post(
         "/chat/completions",
@@ -193,13 +249,13 @@ async def test_chat_completions_custom_requires_api_base(client: AsyncClient):
 async def test_chat_completions_stream_emits_error_chunk_on_failure(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    import backend_app.routers.chat as chat_router
+    import backend_app.services.chat as chat_service
 
     def _failing_bot_stream(messages, workspace, session_id="default", runtime_config=None, **kwargs):
         raise RuntimeError("boom")
         yield "unreachable"
 
-    monkeypatch.setattr(chat_router, "bot_stream", _failing_bot_stream)
+    monkeypatch.setattr(chat_service, "bot_stream", _failing_bot_stream)
 
     response = await client.post(
         "/chat/completions",
@@ -216,4 +272,108 @@ async def test_chat_completions_stream_emits_error_chunk_on_failure(
 
     stop_chunk = json.loads(lines[-1])
     assert stop_chunk["choices"][0]["finish_reason"] == "stop", f"expected stop chunk, got: {stop_chunk}"
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_flag_off_uses_legacy_path(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    import backend_app.services.agent_chat as agent_chat_service
+    import backend_app.services.chat as chat_service
+
+    object.__setattr__(settings, "agent_enabled", False)
+
+    legacy_called = {"value": False}
+
+    def _legacy_stream(messages, workspace, session_id="default", runtime_config=None, **kwargs):
+        legacy_called["value"] = True
+        yield "<Answer>\nlegacy\n</Answer>\n"
+
+    def _unexpected_agent_stream(*args, **kwargs):
+        raise AssertionError("agent path should not be used when flag is off")
+
+    monkeypatch.setattr(chat_service, "bot_stream", _legacy_stream)
+    monkeypatch.setattr(agent_chat_service, "agent_stream", _unexpected_agent_stream)
+
+    response = await client.post(
+        "/chat/completions",
+        json={"messages": [{"role": "user", "content": "hi"}], "session_id": "legacy-only"},
+    )
+    assert response.status_code == 200, response.text
+    lines = [line async for line in response.aiter_lines() if line.strip()]
+    assert legacy_called["value"] is True
+    assert "legacy" in json.loads(lines[0])["choices"][0]["delta"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_uses_agent_path_when_feature_flag_enabled(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    import backend_app.services.agent_chat as agent_chat_service
+    import backend_app.services.chat as chat_service
+
+    token, workspace_id, session_id = await _create_authenticated_workspace_session(client)
+
+    legacy_called = {"value": False}
+
+    def _legacy_stream(messages, workspace, session_id="default", runtime_config=None, **kwargs):
+        legacy_called["value"] = True
+        yield "<Answer>\nlegacy\n</Answer>\n"
+
+    def _agent_stream(messages, *, runtime_context):
+        assert runtime_context.workspace_id == workspace_id
+        assert runtime_context.session_id == session_id
+        yield "<Answer>\nagent\n</Answer>\n"
+
+    monkeypatch.setattr(chat_service, "bot_stream", _legacy_stream)
+    monkeypatch.setattr(agent_chat_service, "agent_stream", _agent_stream)
+
+    response = await client.post(
+        "/chat/completions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "agent_enabled": True,
+            "messages": [{"role": "user", "content": "hi"}],
+            "session_id": session_id,
+            "workspace_id": workspace_id,
+        },
+    )
+    assert response.status_code == 200, response.text
+    lines = [line async for line in response.aiter_lines() if line.strip()]
+    assert legacy_called["value"] is False
+    assert "agent" in json.loads(lines[0])["choices"][0]["delta"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_agent_failure_falls_back_to_legacy(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    import backend_app.services.agent_chat as agent_chat_service
+    import backend_app.services.chat as chat_service
+
+    token, workspace_id, session_id = await _create_authenticated_workspace_session(client)
+
+    def _legacy_stream(messages, workspace, session_id="default", runtime_config=None, **kwargs):
+        yield "<Answer>\nfallback\n</Answer>\n"
+
+    def _failing_agent_stream(messages, *, runtime_context):
+        raise RuntimeError("agent path failed")
+
+    monkeypatch.setattr(chat_service, "bot_stream", _legacy_stream)
+    monkeypatch.setattr(agent_chat_service, "agent_stream", _failing_agent_stream)
+
+    response = await client.post(
+        "/chat/completions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "agent_enabled": True,
+            "messages": [{"role": "user", "content": "hi"}],
+            "session_id": session_id,
+            "workspace_id": workspace_id,
+        },
+    )
+    assert response.status_code == 200, response.text
+    lines = [line async for line in response.aiter_lines() if line.strip()]
+    assert "fallback" in json.loads(lines[0])["choices"][0]["delta"]["content"]
+    assert json.loads(lines[-1])["choices"][0]["finish_reason"] == "stop"
 
