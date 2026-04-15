@@ -22,6 +22,12 @@ dependencies = [
   "argon2-cffi==25.1.0",
   "email-validator==2.3.0",
   "cryptography==45.0.7",
+  "deepagents",
+  "langchain",
+  "langgraph",
+  "langgraph-checkpoint",
+  "langgraph-checkpoint-sqlite",
+  "langgraph-checkpoint-redis",
 ]
 
 [dependency-groups]

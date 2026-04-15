@@ -156,6 +156,25 @@ class Settings:
         900,
     )
 
+    # ---- Agent (migration scaffold; no business logic wired yet) ----
+    agent_enabled: bool = _get_bool_env("DEEPANALYZE_AGENT_ENABLED", False)
+    agent_provider: str = os.getenv("DEEPANALYZE_AGENT_PROVIDER", "langgraph").strip().lower()
+    agent_graph_id: str = os.getenv("DEEPANALYZE_AGENT_GRAPH_ID", "default").strip()
+    agent_streaming_mode: str = os.getenv("DEEPANALYZE_AGENT_STREAMING_MODE", "events").strip().lower()
+    agent_checkpoint_backend: str = os.getenv(
+        "DEEPANALYZE_AGENT_CHECKPOINT_BACKEND",
+        "sqlite",
+    ).strip().lower()
+    agent_sqlite_checkpoint_path: str = os.getenv(
+        "DEEPANALYZE_AGENT_SQLITE_CHECKPOINT_PATH",
+        "workspace/agent_checkpoints.sqlite3",
+    ).strip()
+    agent_redis_checkpoint_url: str = os.getenv(
+        "DEEPANALYZE_AGENT_REDIS_CHECKPOINT_URL",
+        "",
+    ).strip()
+    agent_default_timeout_sec: int = _get_int_env("DEEPANALYZE_AGENT_DEFAULT_TIMEOUT_SEC", 120)
+
     @property
     def file_server_base(self) -> str:
         return f"http://{self.http_server_host}:{self.http_server_port}"
