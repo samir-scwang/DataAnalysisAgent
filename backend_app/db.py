@@ -77,6 +77,7 @@ async def get_db_session() -> AsyncIterator[AsyncSession]:
 async def init_models() -> None:
     from .models import command_event as _command_event  # noqa: F401
     from .models import session_meta as _session_meta  # noqa: F401
+    from .models import session_state_snapshot as _session_state_snapshot  # noqa: F401
     from .models import user as _user  # noqa: F401
     from .models import workspace as _workspace  # noqa: F401
 

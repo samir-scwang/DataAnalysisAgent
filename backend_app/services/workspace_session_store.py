@@ -14,6 +14,7 @@ from ..repositories.sessions import (
     rename_session_meta,
     touch_session_meta,
 )
+from ..repositories.session_state_snapshots import record_session_state_snapshot
 from ..schemas.workspace import SessionMetaResponse
 from . import session_store as legacy_session_store
 
@@ -63,6 +64,15 @@ async def create_workspace_session(
     await redis.set(
         legacy_session_store._session_messages_key(meta.session_id),  # noqa: SLF001
         legacy_session_store._json_dumps(welcome),  # noqa: SLF001
+    )
+    await record_session_state_snapshot(
+        db_session,
+        user_id=workspace.user_id,
+        workspace_id=workspace.workspace_id,
+        session_id=meta.session_id,
+        source="redis_messages",
+        payload={"messages": welcome},
+        message_count=len(welcome),
     )
     return {
         "session": {
@@ -149,6 +159,15 @@ async def save_workspace_session_messages(
     await redis.set(
         legacy_session_store._session_messages_key(session_id),  # noqa: SLF001
         legacy_session_store._json_dumps(normalized),  # noqa: SLF001
+    )
+    await record_session_state_snapshot(
+        db_session,
+        user_id=workspace.user_id,
+        workspace_id=workspace.workspace_id,
+        session_id=session_id,
+        source="redis_messages",
+        payload={"messages": normalized},
+        message_count=len(normalized),
     )
     await touch_session_meta(db_session, meta)
     return await get_workspace_session_detail(
