@@ -8,7 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from ..errors import format_user_stream_error, map_exception
-from ..services.agent_chat import resolve_agent_runtime_context_for_chat
+from ..services.agent_chat import is_agent_chat_enabled, resolve_agent_runtime_context_for_chat
 from ..services.chat import build_chat_runtime_config, chat_stream, request_stop
 from ..services.execution import execute_code_safe
 from ..services.workspace_paths import resolve_workspace_dir_for_writes
@@ -96,7 +96,9 @@ async def chat(request: Request, body: dict = Body(...)):
         runtime_config = build_chat_runtime_config(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    agent_runtime_context = await resolve_agent_runtime_context_for_chat(request, body)
+    agent_runtime_context = None
+    if is_agent_chat_enabled(body, settings):
+        agent_runtime_context = await resolve_agent_runtime_context_for_chat(request, body)
 
     request_id = getattr(request.state, "request_id", None)
 
