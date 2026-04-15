@@ -12,10 +12,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 from ..settings import settings
 from .workspace import (
     build_download_url,
-    get_session_workspace,
+    build_v1_workspace_download_url,
     register_generated_paths,
     uniquify_path,
 )
+from .workspace_paths import resolve_workspace_dir_for_writes
 
 logger = logging.getLogger(__name__)
 
@@ -454,14 +455,20 @@ def _to_file_meta(
     session_id: str,
     workspace_root: Path,
     file_path: Path | None,
+    *,
+    v1_workspace_id: str | None = None,
 ) -> dict[str, Any] | None:
     if file_path is None:
         return None
     rel_path = file_path.relative_to(workspace_root).as_posix()
+    if v1_workspace_id:
+        download_url = build_v1_workspace_download_url(v1_workspace_id, rel_path, download=True)
+    else:
+        download_url = build_download_url(f"{session_id}/{rel_path}")
     return {
         "name": file_path.name,
         "path": rel_path,
-        "download_url": build_download_url(f"{session_id}/{rel_path}"),
+        "download_url": download_url,
     }
 
 
@@ -472,8 +479,10 @@ def export_report_from_body(body: dict[str, Any]) -> dict[str, Any]:
 
     title = (body.get("title") or "").strip()
     session_id = body.get("session_id", "default")
-    workspace_dir = get_session_workspace(session_id)
-    workspace_root = Path(workspace_dir)
+    workspace_id = body.get("workspace_id")
+    user_id = body.get("user_id")
+    workspace_dir = resolve_workspace_dir_for_writes(session_id, workspace_id, user_id)
+    workspace_root = Path(workspace_dir).resolve()
 
     md_text = extract_sections_from_messages(messages)
     if not md_text:
@@ -497,7 +506,7 @@ def export_report_from_body(body: dict[str, Any]) -> dict[str, Any]:
             pdf_result["error"],
         )
     register_generated_paths(
-        session_id,
+        str(workspace_root),
         [
             md_path.relative_to(workspace_root).as_posix(),
             *(
@@ -508,8 +517,9 @@ def export_report_from_body(body: dict[str, Any]) -> dict[str, Any]:
         ],
     )
 
-    md_meta = _to_file_meta(session_id, workspace_root, md_path)
-    pdf_meta = _to_file_meta(session_id, workspace_root, pdf_path)
+    v1_ws = str(workspace_id).strip() if workspace_id else None
+    md_meta = _to_file_meta(session_id, workspace_root, md_path, v1_workspace_id=v1_ws)
+    pdf_meta = _to_file_meta(session_id, workspace_root, pdf_path, v1_workspace_id=v1_ws)
 
     return {
         "message": "exported",

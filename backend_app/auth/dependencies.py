@@ -65,3 +65,12 @@ async def require_active_user(
         email=user.email,
         status=user.status,
     )
+
+
+async def optional_active_user(
+    session: AsyncSession = Depends(get_db_session),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> AuthenticatedPrincipal | None:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        return None
+    return await require_active_user(session, credentials)

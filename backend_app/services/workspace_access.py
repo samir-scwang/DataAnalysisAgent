@@ -58,6 +58,8 @@ def resolve_workspace_root(workspace: Workspace) -> Path:
 
 
 def resolve_workspace_env_path(workspace: Workspace) -> Path:
-    env_path = (Path(settings.workspace_base_dir).resolve() / workspace.sandbox_env_relpath).resolve()
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    return env_path
+    """Shared project venv interpreter (workspace row is ignored)."""
+    from .sandbox_env import resolve_shared_venv_python
+
+    _ = workspace
+    return resolve_shared_venv_python()

@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 from ..errors import format_user_stream_error, map_exception
 from ..services.chat import bot_stream, build_chat_runtime_config, request_stop
 from ..services.execution import execute_code_safe
-from ..services.workspace import get_session_workspace
+from ..services.workspace_paths import resolve_workspace_dir_for_writes
 from ..settings import settings
 
 
@@ -42,7 +42,7 @@ async def execute_code_api(request: dict):
     session_id = request.get("session_id", "default")
     workspace_id = request.get("workspace_id")
     user_id = request.get("user_id")
-    workspace_dir = get_session_workspace(str(workspace_id or session_id))
+    workspace_dir = resolve_workspace_dir_for_writes(session_id, workspace_id, user_id)
 
     if not code:
         return {

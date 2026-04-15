@@ -18,12 +18,8 @@ from .execution import (
     execute_code_safe,
     snapshot_workspace_files,
 )
-from .workspace import (
-    collect_file_info,
-    get_session_workspace,
-    register_generated_paths,
-    uniquify_path,
-)
+from .workspace import collect_file_info, register_generated_paths, uniquify_path
+from .workspace_paths import resolve_workspace_dir_for_writes
 from ..settings import CHINESE_MATPLOTLIB_BOOTSTRAP, settings
 
 
@@ -451,7 +447,7 @@ def _save_answer_markdown_report(
     report_path.write_text(answer_content.rstrip() + "\n", encoding="utf-8")
 
     rel_path = report_path.relative_to(workspace_root).as_posix()
-    register_generated_paths(artifact_scope_id, [rel_path])
+    register_generated_paths(str(workspace_root), [rel_path])
     return report_path
 
 
@@ -470,7 +466,7 @@ def bot_stream(
     conversation = deepcopy(messages or [])
     workspace_paths = list(workspace or [])
     workspace_scope_id = workspace_id or session_id
-    workspace_dir = get_session_workspace(workspace_scope_id)
+    workspace_dir = resolve_workspace_dir_for_writes(session_id, workspace_id, user_id)
     generated_dir = str(Path(workspace_dir) / "generated")
     Path(generated_dir).mkdir(parents=True, exist_ok=True)
 
@@ -543,6 +539,7 @@ def bot_stream(
                                     [report_path],
                                     workspace_dir,
                                     workspace_scope_id,
+                                    v1_workspace_id=workspace_id,
                                 )
                                 if file_block:
                                     cur_res += file_block
@@ -579,6 +576,7 @@ def bot_stream(
                                 [report_path],
                                 workspace_dir,
                                 workspace_scope_id,
+                                v1_workspace_id=workspace_id,
                             )
                             if file_block:
                                 cur_res += file_block
@@ -615,7 +613,7 @@ def bot_stream(
                 code_str,
                 workspace_dir,
                 session_id,
-                workspace_id=workspace_scope_id if workspace_id else None,
+                workspace_id=workspace_id,
                 user_id=user_id,
             )
             if stop_event.is_set():
@@ -625,11 +623,16 @@ def bot_stream(
                 before_state,
                 after_state,
                 generated_dir,
-                workspace_scope_id,
+                workspace_dir,
             )
 
             exe_str = f"\n<Execute>\n```\n{exe_output}\n```\n</Execute>\n"
-            file_block = build_file_block(artifact_paths, workspace_dir, workspace_scope_id)
+            file_block = build_file_block(
+                artifact_paths,
+                workspace_dir,
+                workspace_scope_id,
+                v1_workspace_id=workspace_id,
+            )
             yield exe_str + file_block
 
             conversation.append(

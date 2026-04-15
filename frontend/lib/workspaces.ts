@@ -200,6 +200,28 @@ export async function createWorkspace(name: string): Promise<WorkspaceSummary> {
   return normalizeWorkspace(data?.workspace ?? data);
 }
 
+export async function adoptLegacySession(
+  legacySessionId: string,
+  workspaceName = ""
+): Promise<{ workspace: WorkspaceSummary; session: WorkspaceSessionSummary }> {
+  const response = await apiFetch(
+    buildApiUrl(`${WORKSPACES_ENDPOINT}/adopt-legacy-session`),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        legacy_session_id: legacySessionId,
+        workspace_name: workspaceName,
+      }),
+    }
+  );
+  const data = await readJson(response);
+  return {
+    workspace: normalizeWorkspace(data?.workspace ?? {}),
+    session: normalizeSession(data?.session ?? {}),
+  };
+}
+
 export async function listSessionsForWorkspace(workspaceId: string): Promise<{
   mode: WorkspaceMode;
   sessions: WorkspaceSessionSummary[];

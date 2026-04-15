@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -13,11 +14,27 @@ from pathlib import Path
 from typing import Iterator
 
 from ..errors import AppError
+from ..settings import settings
 
 
 _ENV_LOCKS: dict[str, threading.Lock] = {}
 _ENV_LOCKS_GUARD = threading.Lock()
 LOCK_FILENAME = "env.lock.json"
+# Single process lock for all pip / shared venv mutations (all workspaces share one env).
+_SHARED_ENV_LOCK_KEY = "shared_project_env"
+_MISSING_MODULE_RE = re.compile(
+    r"(?:ModuleNotFoundError|ImportError):\s*No module named\s*['\"]?([A-Za-z0-9_.-]+)['\"]?",
+    re.MULTILINE,
+)
+# Import name -> PyPI distribution name (subset of common data-science imports).
+_PIP_PACKAGE_ALIASES: dict[str, str] = {
+    "sklearn": "scikit-learn",
+    "cv2": "opencv-python",
+    "PIL": "Pillow",
+    "yaml": "pyyaml",
+    "bs4": "beautifulsoup4",
+}
+
 SENSITIVE_ENV_KEYS = {
     "ANTHROPIC_API_KEY",
     "AWS_ACCESS_KEY_ID",
@@ -107,9 +124,43 @@ def env_pip_path(env_path: Path) -> Path:
     return env_path / scripts_dir / ("pip.exe" if os.name == "nt" else "pip")
 
 
+def resolve_shared_venv_python() -> Path:
+    """Python interpreter for code execution and pip — shared project venv, not per-workspace."""
+    return ensure_workspace_venv(Path(settings.resolved_shared_venv_root))
+
+
 def resolve_workspace_python(workspace_dir: str | Path) -> Path:
-    sandbox = resolve_workspace_sandbox(workspace_dir)
-    return ensure_workspace_venv(sandbox.env_path)
+    _ = workspace_dir  # execution cwd is still workspace-specific; interpreter is shared
+    return resolve_shared_venv_python()
+
+
+def parse_missing_pip_module(text: str) -> str | None:
+    """First missing module name from Traceback / ImportError / ModuleNotFoundError text."""
+    if not text:
+        return None
+    match = _MISSING_MODULE_RE.search(text)
+    if not match:
+        return None
+    return match.group(1).strip()
+
+
+def is_safe_pip_package_token(name: str) -> bool:
+    if not name or len(name) > 120:
+        return False
+    if ".." in name or name.startswith(("-", "@")):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_.-]+", name))
+
+
+def normalize_pip_package_name(import_or_dist_name: str) -> str:
+    """Map common import names to PyPI package names; otherwise return input (or top-level segment)."""
+    raw = import_or_dist_name.strip()
+    if not raw:
+        return raw
+    head = raw.split(".", 1)[0].strip()
+    if head in _PIP_PACKAGE_ALIASES:
+        return _PIP_PACKAGE_ALIASES[head]
+    return head
 
 
 def build_sandbox_env(python_path: Path, *, base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -130,9 +181,10 @@ def build_sandbox_env(python_path: Path, *, base_env: dict[str, str] | None = No
     return env
 
 
-def _lock_file_path(workspace_dir: str | Path) -> Path:
-    sandbox = resolve_workspace_sandbox(workspace_dir)
-    return sandbox.locks_dir / LOCK_FILENAME
+def _shared_env_mutation_lock_path() -> Path:
+    meta = settings.resolved_project_root / ".deepanalyze"
+    meta.mkdir(parents=True, exist_ok=True)
+    return meta / LOCK_FILENAME
 
 
 @contextmanager
@@ -143,19 +195,21 @@ def acquire_env_mutation_lock(
     session_id: str = "default",
     reason: str = "environment mutation",
 ) -> Iterator[Path]:
-    lock = get_env_lock(workspace_id)
+    _ = workspace_dir
+    _clear_stale_env_lock_file_at(_shared_env_mutation_lock_path())
+    lock = get_env_lock(_SHARED_ENV_LOCK_KEY)
     acquired = lock.acquire(blocking=False)
     if not acquired:
         raise AppError(
             code="WORKSPACE_ENV_BUSY",
-            message="Workspace environment is busy.",
-            hint="Another session is mutating the workspace environment. Please retry shortly.",
+            message="Shared project environment is busy.",
+            hint="Another request is installing packages into the shared venv. Please retry shortly.",
             status_code=409,
             retryable=True,
             details={"workspace_id": workspace_id, "session_id": session_id},
         )
 
-    lock_path = _lock_file_path(workspace_dir)
+    lock_path = _shared_env_mutation_lock_path()
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path.write_text(
@@ -179,8 +233,29 @@ def acquire_env_mutation_lock(
             lock.release()
 
 
-def read_env_mutation_lock(workspace_dir: str | Path) -> dict[str, str] | None:
-    lock_path = _lock_file_path(workspace_dir)
+def _clear_stale_env_lock_file_at(lock_path: Path, *, max_age_sec: float = 900) -> None:
+    """Remove on-disk lock file left behind by crashed processes (best-effort)."""
+    if not lock_path.exists():
+        return
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        locked_at = payload.get("locked_at") if isinstance(payload, dict) else None
+        if not locked_at:
+            lock_path.unlink(missing_ok=True)
+            return
+        ts = datetime.fromisoformat(str(locked_at).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        if age > max_age_sec:
+            lock_path.unlink(missing_ok=True)
+    except Exception:
+        lock_path.unlink(missing_ok=True)
+
+
+def read_env_mutation_lock(workspace_dir: str | Path | None = None) -> dict[str, str] | None:
+    _ = workspace_dir
+    lock_path = _shared_env_mutation_lock_path()
     if not lock_path.exists():
         return None
     try:
@@ -207,7 +282,7 @@ def run_pip_install(
     ):
         from .command_history import append_workspace_command_event, create_workspace_command_event
 
-        python_path = ensure_workspace_venv(sandbox.env_path)
+        python_path = resolve_shared_venv_python()
         env = build_sandbox_env(python_path)
         command = [str(python_path), "-m", "pip", "install", *packages]
         command_text = " ".join(command[2:])

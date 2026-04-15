@@ -61,6 +61,27 @@ async def create_session_meta(
     return meta
 
 
+async def create_session_meta_with_id(
+    session: AsyncSession,
+    *,
+    session_id: str,
+    workspace_id: str,
+    user_id: str,
+    title: str = "",
+) -> SessionMeta:
+    meta = SessionMeta(
+        session_id=(session_id or "").strip(),
+        workspace_id=workspace_id,
+        user_id=user_id,
+        title=(title or "").strip() or "Imported Session",
+        status="active",
+    )
+    session.add(meta)
+    await session.commit()
+    await session.refresh(meta)
+    return meta
+
+
 async def rename_session_meta(
     session: AsyncSession, meta: SessionMeta, title: str
 ) -> SessionMeta:

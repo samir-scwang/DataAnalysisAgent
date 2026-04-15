@@ -37,13 +37,14 @@ import {
 } from "@/components/ui/table";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { API_URLS, API_CONFIG, buildApiUrlWithParams } from "@/lib/config";
+import { API_URLS, API_CONFIG, buildApiUrl, buildApiUrlWithParams } from "@/lib/config";
 import { consumeFreshLoginChatBootstrap } from "@/lib/auth";
 import { apiFetch } from "@/lib/api-client";
 import { useAuth } from "@/hooks/use-auth";
 import { useWorkspaces } from "@/hooks/use-workspaces";
 import { useCommandHistory } from "@/hooks/use-command-history";
 import {
+  adoptLegacySession,
   buildScopedWorkspaceUrl as buildScopedWorkspaceUrlFromLib,
   createSessionForWorkspace,
   deleteSessionForWorkspace,
@@ -832,6 +833,7 @@ export function ThreePanelInterface() {
 
   // Session ID：用于区分不同浏览器用户（无需登录）
   const [sessionId, setSessionId] = useState<string>("");
+  const [adoptLegacyLoading, setAdoptLegacyLoading] = useState(false);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [sessionMessagesLoaded, setSessionMessagesLoaded] = useState(false);
@@ -1090,6 +1092,12 @@ export function ThreePanelInterface() {
           messages: payloadMessages,
           title,
           session_id: sessionId,
+          ...(!isLegacyWorkspaceId(selectedWorkspaceId) && auth.user?.user_id
+            ? {
+                workspace_id: selectedWorkspaceId,
+                user_id: auth.user.user_id,
+              }
+            : {}),
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1955,6 +1963,51 @@ export function ThreePanelInterface() {
     }
   };
 
+  const handleAdoptLegacySession = useCallback(async () => {
+    if (!auth.user?.user_id) {
+      toast({
+        description: uiLanguage === "zh" ? "请先登录再导入" : "Sign in to import",
+        variant: "destructive",
+      });
+      return;
+    }
+    if (!sessionId || !isLegacyWorkspaceId(selectedWorkspaceId)) {
+      return;
+    }
+    setAdoptLegacyLoading(true);
+    try {
+      const { workspace } = await adoptLegacySession(sessionId);
+      await refreshWorkspaces();
+      selectWorkspace(workspace.workspace_id);
+      await loadSessions(workspace.workspace_id);
+      sessionIdRef.current = sessionId;
+      toast({
+        description:
+          uiLanguage === "zh" ? "已导入并切换到新工作区" : "Imported and switched to new workspace",
+      });
+      void loadWorkspaceFiles();
+      void loadWorkspaceTree();
+    } catch (error) {
+      console.error("adopt legacy session error", error);
+      toast({
+        description: uiLanguage === "zh" ? "导入失败" : "Import failed",
+        variant: "destructive",
+      });
+    } finally {
+      setAdoptLegacyLoading(false);
+    }
+  }, [
+    auth.user?.user_id,
+    sessionId,
+    selectedWorkspaceId,
+    uiLanguage,
+    refreshWorkspaces,
+    selectWorkspace,
+    loadSessions,
+    toast,
+    loadWorkspaceFiles,
+  ]);
+
   const toggleExpand = (p: string) =>
     setExpanded((prev) => ({ ...prev, [p]: !prev[p] }));
 
@@ -2007,6 +2060,20 @@ export function ThreePanelInterface() {
         uiLanguage === "zh"
           ? "还没有工作区，先创建一个再开始。"
           : "No workspaces yet. Create one to get started.",
+      adoptLegacyButton:
+        uiLanguage === "zh"
+          ? "导入当前会话到工作区"
+          : "Import current session to workspace",
+      adoptLegacyHint:
+        uiLanguage === "zh"
+          ? "将本机兼容模式会话的文件与聊天记录关联到你的账号工作区（需登录）。"
+          : "Copy files and link this legacy session to an account workspace (login required).",
+      adoptLegacySuccess:
+        uiLanguage === "zh" ? "已导入并切换到新工作区" : "Imported and switched to new workspace",
+      adoptLegacyFailed:
+        uiLanguage === "zh" ? "导入失败" : "Import failed",
+      adoptLegacyNeedLogin:
+        uiLanguage === "zh" ? "请先登录再导入" : "Sign in to import",
       renameWorkspace:
         uiLanguage === "zh" ? "输入工作区名称" : "Enter a workspace name",
       createWorkspaceFailed:
@@ -3030,6 +3097,12 @@ export function ThreePanelInterface() {
         const rawPath = parsed.searchParams.get("path") || "";
         return decodeURIComponent(rawPath).split("/").pop() || "";
       }
+      if (
+        /^\/v1\/workspaces\/[^/]+\/(download|preview)$/.test(parsed.pathname)
+      ) {
+        const rawPath = parsed.searchParams.get("path") || "";
+        return decodeURIComponent(rawPath).split("/").pop() || "";
+      }
       return decodeURIComponent(parsed.pathname.split("/").pop() || "");
     } catch {
       return url.split(/[/?#]/).pop() || "";
@@ -3222,6 +3295,9 @@ export function ThreePanelInterface() {
       };
 
       const parsed = parseCandidate(trimmed);
+      if (parsed && /^\/v1\/workspaces\//.test(parsed.pathname)) {
+        return buildApiUrl(`${parsed.pathname}${parsed.search || ""}`);
+      }
       const isAbsoluteHttp = /^https?:\/\//i.test(trimmed);
       const isLocalLikeHost =
         !!parsed &&
@@ -3294,7 +3370,7 @@ export function ThreePanelInterface() {
         download: desiredDownload,
       });
     },
-    [buildWorkspaceTransferUrl, resolveWorkspaceRelativePath, sessionId]
+    [buildApiUrl, buildWorkspaceTransferUrl, resolveWorkspaceRelativePath, sessionId]
   );
 
   const resolveWorkspaceFileUrl = useCallback(
@@ -3372,16 +3448,20 @@ export function ThreePanelInterface() {
 
       try {
         const previewPath = file.path || file.name;
-        const res = await apiFetch(
-          buildApiUrlWithParams(API_CONFIG.ENDPOINTS.WORKSPACE_PREVIEW, {
-            path: previewPath,
-            session_id: sessionId,
-            page: nextPage,
-            page_size: PREVIEW_TABLE_PAGE_SIZE,
-            table_name: nextTableName,
-            sheet_name: nextSheetName,
-          })
-        );
+        const previewParams: Record<string, string | number> = {
+          path: previewPath,
+          page: nextPage,
+          page_size: PREVIEW_TABLE_PAGE_SIZE,
+          table_name: nextTableName,
+          sheet_name: nextSheetName,
+        };
+        if (isLegacyWorkspaceId(selectedWorkspaceId)) {
+          previewParams.session_id = sessionId;
+        }
+        const previewEndpoint = isLegacyWorkspaceId(selectedWorkspaceId)
+          ? API_CONFIG.ENDPOINTS.WORKSPACE_PREVIEW
+          : `/v1/workspaces/${encodeURIComponent(selectedWorkspaceId)}/preview`;
+        const res = await apiFetch(buildApiUrlWithParams(previewEndpoint, previewParams));
         if (!res.ok) throw new Error("failed to fetch preview");
         const payload = (await res.json()) as PreviewPayload;
         setPreviewPayload(payload);
@@ -3399,7 +3479,7 @@ export function ThreePanelInterface() {
         setPreviewLoading(false);
       }
     },
-    [sessionId]
+    [sessionId, selectedWorkspaceId]
   );
 
   const openFullPreview = useCallback(
@@ -3570,6 +3650,12 @@ export function ThreePanelInterface() {
         messages: buildExportMessages(),
         title: getPrevUserQuestionText(messages.length),
         session_id: sessionId,
+        ...(!isLegacyWorkspaceId(selectedWorkspaceId) && auth.user?.user_id
+          ? {
+              workspace_id: selectedWorkspaceId,
+              user_id: auth.user.user_id,
+            }
+          : {}),
       };
       const data = await requestExport(API_URLS.EXPORT_REPORT, payload);
       const pdfStatus = data.pdf_status || (data.files?.pdf ? "ok" : null);
@@ -6061,6 +6147,27 @@ export function ThreePanelInterface() {
                     empty: textLabels.emptyWorkspaces,
                   }}
                 />
+
+                {auth.user && isLegacyWorkspaceId(selectedWorkspaceId) && sessionId ? (
+                  <div className="rounded-2xl border border-dashed border-gray-200 dark:border-gray-800 px-3 py-3 space-y-2">
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      {textLabels.adoptLegacyHint}
+                    </p>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="w-full rounded-xl"
+                      disabled={adoptLegacyLoading}
+                      onClick={() => void handleAdoptLegacySession()}
+                    >
+                      {adoptLegacyLoading ? (
+                        <RefreshCw className="h-4 w-4 mr-2 animate-spin" />
+                      ) : null}
+                      {textLabels.adoptLegacyButton}
+                    </Button>
+                  </div>
+                ) : null}
 
                 <Card className="rounded-2xl border-gray-200/80 dark:border-gray-800/80 p-3 space-y-3">
                   <div className="flex items-start justify-between gap-3">

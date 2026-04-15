@@ -52,6 +52,17 @@ def create_app() -> FastAPI:
         response.headers.setdefault("x-request-id", rid)
         return response
 
+    @app.middleware("http")
+    async def legacy_api_deprecation_middleware(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/workspace/") or path == "/sessions" or path.startswith("/sessions/"):
+            response.headers["Deprecation"] = "true"
+            response.headers["X-API-Migration"] = (
+                "Prefer /v1/workspaces and nested routes for authenticated workspace flows"
+            )
+        return response
+
     @app.exception_handler(AuthAPIError)
     async def auth_api_error_handler(_: Request, exc: AuthAPIError):
         return JSONResponse(

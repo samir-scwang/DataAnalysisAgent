@@ -9,6 +9,15 @@ export type ApiFetchOptions = RequestInit & {
 
 type AbortReason = "timeout" | "offline" | "caller";
 
+/** Release TCP / service worker slot when discarding a response we will retry or drop. */
+async function discardResponseBody(res: Response): Promise<void> {
+  try {
+    if (res.body) await res.body.cancel();
+  } catch {
+    /* ignore */
+  }
+}
+
 function isAbortError(err: unknown): boolean {
   return (
     err instanceof DOMException
@@ -60,8 +69,14 @@ function sleep(ms: number, signal?: AbortSignal) {
   });
 }
 
+/** One controller per in-flight `apiFetch`; cleared in `finally`. Offline aborts all of them. */
 const inflightControllers = new Set<AbortController>();
 let offlineListenerInstalled = false;
+
+/** For debugging / tests: how many `apiFetch` calls are currently awaiting `fetch`. */
+export function getInflightApiFetchCount(): number {
+  return inflightControllers.size;
+}
 
 function installOfflineAbortListener() {
   if (offlineListenerInstalled) return;
@@ -155,6 +170,7 @@ export const apiFetch = async (
         });
 
         if (attempt < retries && retryOn(res)) {
+          await discardResponseBody(res);
           attempt += 1;
           if (typeof navigator !== "undefined" && navigator.onLine === false) {
             throw new Error("Network offline");

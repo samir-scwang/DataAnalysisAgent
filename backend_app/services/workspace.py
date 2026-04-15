@@ -57,6 +57,22 @@ def build_preview_url(rel_path: str) -> str:
     return _build_workspace_transfer_url(rel_path, download=False)
 
 
+def build_v1_workspace_download_url(workspace_id: str, rel_path: str, *, download: bool = False) -> str:
+    normalized = _normalize_generated_rel_path(rel_path)
+    params = {"path": normalized}
+    if download:
+        params["download"] = "1"
+    safe_id = quote(str(workspace_id).strip(), safe="")
+    return f"/v1/workspaces/{safe_id}/download?{urlencode(params, quote_via=quote)}"
+
+
+def build_v1_workspace_preview_url(workspace_id: str, rel_path: str) -> str:
+    normalized = _normalize_generated_rel_path(rel_path)
+    params = {"path": normalized}
+    safe_id = quote(str(workspace_id).strip(), safe="")
+    return f"/v1/workspaces/{safe_id}/preview?{urlencode(params, quote_via=quote)}"
+
+
 def _generated_index_path(workspace_root: Path) -> Path:
     return workspace_root / "generated" / GENERATED_INDEX_FILENAME
 
@@ -65,8 +81,8 @@ def _normalize_generated_rel_path(path: str) -> str:
     return str(path or "").replace("\\", "/").lstrip("./")
 
 
-def load_generated_index(session_id: str) -> set[str]:
-    workspace_root = resolve_workspace_root(session_id)
+def load_generated_index_for_root(workspace_root: Path | str) -> set[str]:
+    workspace_root = Path(workspace_root).resolve()
     index_path = _generated_index_path(workspace_root)
     if not index_path.exists():
         return set()
@@ -87,12 +103,16 @@ def load_generated_index(session_id: str) -> set[str]:
         if candidate.exists() and candidate.is_file():
             existing.add(rel_path)
     if existing != normalized:
-        save_generated_index(session_id, existing)
+        save_generated_index_for_root(workspace_root, existing)
     return existing
 
 
-def save_generated_index(session_id: str, rel_paths: Iterable[str]) -> None:
-    workspace_root = resolve_workspace_root(session_id)
+def load_generated_index(session_id: str) -> set[str]:
+    return load_generated_index_for_root(resolve_workspace_root(session_id))
+
+
+def save_generated_index_for_root(workspace_root: Path | str, rel_paths: Iterable[str]) -> None:
+    workspace_root = Path(workspace_root).resolve()
     index_path = _generated_index_path(workspace_root)
     index_path.parent.mkdir(parents=True, exist_ok=True)
     normalized = sorted(
@@ -108,14 +128,19 @@ def save_generated_index(session_id: str, rel_paths: Iterable[str]) -> None:
     )
 
 
-def register_generated_paths(session_id: str, rel_paths: Iterable[str]) -> set[str]:
-    generated = load_generated_index(session_id)
+def save_generated_index(session_id: str, rel_paths: Iterable[str]) -> None:
+    save_generated_index_for_root(resolve_workspace_root(session_id), rel_paths)
+
+
+def register_generated_paths(workspace_dir: str, rel_paths: Iterable[str]) -> set[str]:
+    workspace_root = Path(workspace_dir).resolve()
+    generated = load_generated_index_for_root(workspace_root)
     generated.update(
         _normalize_generated_rel_path(str(path))
         for path in rel_paths
         if _normalize_generated_rel_path(str(path))
     )
-    save_generated_index(session_id, generated)
+    save_generated_index_for_root(workspace_root, generated)
     return generated
 
 
@@ -340,8 +365,9 @@ def preview_workspace_file(
     page_size: int = 50,
     table_name: str = "",
     sheet_name: str = "",
+    workspace_root: Path | None = None,
 ) -> dict:
-    file_path = resolve_workspace_path(session_id, relative_path)
+    file_path = resolve_workspace_path(session_id, relative_path, workspace_root=workspace_root)
     if not file_path.exists() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -462,8 +488,9 @@ def get_workspace_file_response(
     relative_path: str,
     *,
     download: bool = False,
+    workspace_root: Path | None = None,
 ) -> FileResponse:
-    file_path = resolve_workspace_path(session_id, relative_path)
+    file_path = resolve_workspace_path(session_id, relative_path, workspace_root=workspace_root)
     if not file_path.exists() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -505,10 +532,21 @@ def resolve_workspace_root(session_id: str) -> Path:
     return Path(get_session_workspace(session_id)).resolve()
 
 
-def resolve_workspace_path(session_id: str, relative_path: str = "") -> Path:
-    workspace_root = resolve_workspace_root(session_id)
-    target = (workspace_root / (relative_path or "")).resolve()
-    if target != workspace_root and workspace_root not in target.parents:
+def _effective_workspace_root(session_id: str, *, workspace_root: Path | None) -> Path:
+    if workspace_root is not None:
+        return Path(workspace_root).resolve()
+    return resolve_workspace_root(session_id)
+
+
+def resolve_workspace_path(
+    session_id: str,
+    relative_path: str = "",
+    *,
+    workspace_root: Path | None = None,
+) -> Path:
+    root = _effective_workspace_root(session_id, workspace_root=workspace_root)
+    target = (root / (relative_path or "")).resolve()
+    if target != root and root not in target.parents:
         raise HTTPException(status_code=400, detail="Invalid path")
     return target
 
@@ -522,9 +560,14 @@ def _is_generated_workspace_path(rel_path: str, generated_index: set[str]) -> bo
     return normalized in generated_index or normalized == "generated" or normalized.startswith("generated/")
 
 
-def list_workspace_files(session_id: str) -> list[dict]:
-    workspace_root = resolve_workspace_root(session_id)
-    generated_index = load_generated_index(session_id)
+def list_workspace_files_at_root(
+    workspace_root: Path | str,
+    *,
+    url_scope_id: str,
+    v1_workspace_id: str | None = None,
+) -> list[dict]:
+    workspace_root = Path(workspace_root).resolve()
+    generated_index = load_generated_index_for_root(workspace_root)
     files: list[dict] = []
     all_files = [
         path
@@ -533,7 +576,21 @@ def list_workspace_files(session_id: str) -> list[dict]:
     ]
     for file_path in sorted(all_files, key=lambda path: _rel_path(path, workspace_root).lower()):
         rel = _rel_path(file_path, workspace_root)
-        rel_path = f"{session_id}/{rel}"
+        if v1_workspace_id:
+            download_url = build_v1_workspace_download_url(v1_workspace_id, rel, download=True)
+            preview_url = (
+                build_v1_workspace_preview_url(v1_workspace_id, rel)
+                if file_path.suffix.lower() in PREVIEWABLE_EXTENSIONS
+                else None
+            )
+        else:
+            legacy_scope = f"{url_scope_id}/{rel}"
+            download_url = build_download_url(legacy_scope)
+            preview_url = (
+                build_preview_url(legacy_scope)
+                if file_path.suffix.lower() in PREVIEWABLE_EXTENSIONS
+                else None
+            )
         files.append(
             {
                 "name": file_path.name,
@@ -543,15 +600,16 @@ def list_workspace_files(session_id: str) -> list[dict]:
                 "icon": get_file_icon(file_path.suffix),
                 "category": classify_file_type(file_path),
                 "is_generated": _is_generated_workspace_path(rel, generated_index),
-                "download_url": build_download_url(rel_path),
-                "preview_url": (
-                    build_preview_url(rel_path)
-                    if file_path.suffix.lower() in PREVIEWABLE_EXTENSIONS
-                    else None
-                ),
+                "download_url": download_url,
+                "preview_url": preview_url,
             }
         )
     return files
+
+
+def list_workspace_files(session_id: str) -> list[dict]:
+    workspace_root = resolve_workspace_root(session_id)
+    return list_workspace_files_at_root(workspace_root, url_scope_id=session_id)
 
 
 def download_generated_bundle(session_id: str, category: str = "all") -> FileResponse:
@@ -620,9 +678,16 @@ def build_tree(
     root: Path | None = None,
     session_id: str = "default",
     generated_index: set[str] | None = None,
+    *,
+    workspace_index_root: Path | None = None,
+    v1_workspace_id: str | None = None,
 ) -> dict:
     root = root or path
-    generated_index = generated_index if generated_index is not None else load_generated_index(session_id)
+    if generated_index is None:
+        if workspace_index_root is not None:
+            generated_index = load_generated_index_for_root(workspace_index_root)
+        else:
+            generated_index = load_generated_index(session_id)
     node: dict = {
         "name": path.name or "workspace",
         "path": _rel_path(path, root),
@@ -634,7 +699,14 @@ def build_tree(
             return (candidate.name == "generated", not candidate.is_dir(), candidate.name.lower())
 
         node["children"] = [
-            build_tree(child, root, session_id, generated_index)
+            build_tree(
+                child,
+                root,
+                session_id,
+                generated_index,
+                workspace_index_root=workspace_index_root,
+                v1_workspace_id=v1_workspace_id,
+            )
             for child in sorted(path.iterdir(), key=sort_key)
             if not child.name.startswith(".") and not _is_internal_workspace_file(child)
         ]
@@ -646,14 +718,24 @@ def build_tree(
     node["extension"] = path.suffix.lower()
     node["icon"] = get_file_icon(path.suffix)
     node["is_generated"] = _is_generated_workspace_path(rel, generated_index)
-    node["download_url"] = build_download_url(f"{session_id}/{rel}")
-    if path.suffix.lower() in PREVIEWABLE_EXTENSIONS:
-        node["preview_url"] = build_preview_url(f"{session_id}/{rel}")
+    if v1_workspace_id:
+        node["download_url"] = build_v1_workspace_download_url(v1_workspace_id, rel, download=True)
+        if path.suffix.lower() in PREVIEWABLE_EXTENSIONS:
+            node["preview_url"] = build_v1_workspace_preview_url(v1_workspace_id, rel)
+    else:
+        node["download_url"] = build_download_url(f"{session_id}/{rel}")
+        if path.suffix.lower() in PREVIEWABLE_EXTENSIONS:
+            node["preview_url"] = build_preview_url(f"{session_id}/{rel}")
     return node
 
 
-def delete_workspace_file(session_id: str, relative_path: str) -> dict:
-    target = resolve_workspace_path(session_id, relative_path)
+def delete_workspace_file(
+    session_id: str,
+    relative_path: str,
+    *,
+    workspace_root: Path | None = None,
+) -> dict:
+    target = resolve_workspace_path(session_id, relative_path, workspace_root=workspace_root)
     if not target.exists():
         raise HTTPException(status_code=404, detail="Not found")
     if target.is_dir():
@@ -662,24 +744,37 @@ def delete_workspace_file(session_id: str, relative_path: str) -> dict:
     return {"message": "deleted"}
 
 
-def move_workspace_path(session_id: str, src: str, dst_dir: str = "") -> dict:
-    source = resolve_workspace_path(session_id, src)
+def move_workspace_path(
+    session_id: str,
+    src: str,
+    dst_dir: str = "",
+    *,
+    workspace_root: Path | None = None,
+) -> dict:
+    root = _effective_workspace_root(session_id, workspace_root=workspace_root)
+    source = resolve_workspace_path(session_id, src, workspace_root=workspace_root)
     if not source.exists():
         raise HTTPException(status_code=404, detail="Source not found")
 
-    target_dir = resolve_workspace_path(session_id, dst_dir)
+    target_dir = resolve_workspace_path(session_id, dst_dir, workspace_root=workspace_root)
     target_dir.mkdir(parents=True, exist_ok=True)
     target = uniquify_path(target_dir / source.name)
     shutil.move(str(source), str(target))
     return {
         "message": "moved",
-        "new_path": target.relative_to(resolve_workspace_root(session_id)).as_posix(),
+        "new_path": target.relative_to(root).as_posix(),
     }
 
 
-def delete_workspace_dir(session_id: str, relative_path: str, recursive: bool = True) -> dict:
-    workspace_root = resolve_workspace_root(session_id)
-    target = resolve_workspace_path(session_id, relative_path)
+def delete_workspace_dir(
+    session_id: str,
+    relative_path: str,
+    recursive: bool = True,
+    *,
+    workspace_root: Path | None = None,
+) -> dict:
+    workspace_root = _effective_workspace_root(session_id, workspace_root=workspace_root)
+    target = resolve_workspace_path(session_id, relative_path, workspace_root=workspace_root)
     if target == workspace_root:
         raise HTTPException(status_code=400, detail="Cannot delete workspace root")
     if not target.exists():
@@ -735,8 +830,13 @@ async def _save_uploads(
     return saved, rejected
 
 
-async def upload_files_to_workspace(session_id: str, files: Iterable[UploadFile]) -> dict:
-    workspace_root = resolve_workspace_root(session_id)
+async def upload_files_to_workspace(
+    session_id: str,
+    files: Iterable[UploadFile],
+    *,
+    workspace_root: Path | None = None,
+) -> dict:
+    workspace_root = _effective_workspace_root(session_id, workspace_root=workspace_root)
     try:
         saved, rejected = await _save_uploads(workspace_root, workspace_root, files)
         return {
@@ -750,9 +850,15 @@ async def upload_files_to_workspace(session_id: str, files: Iterable[UploadFile]
         raise map_exception(exc, surface="upload", session_id=session_id) from exc
 
 
-async def upload_files_to_dir(session_id: str, directory: str, files: Iterable[UploadFile]) -> dict:
-    workspace_root = resolve_workspace_root(session_id)
-    target_dir = resolve_workspace_path(session_id, directory)
+async def upload_files_to_dir(
+    session_id: str,
+    directory: str,
+    files: Iterable[UploadFile],
+    *,
+    workspace_root: Path | None = None,
+) -> dict:
+    workspace_root = _effective_workspace_root(session_id, workspace_root=workspace_root)
+    target_dir = resolve_workspace_path(session_id, directory, workspace_root=workspace_root)
     target_dir.mkdir(parents=True, exist_ok=True)
     try:
         saved, rejected = await _save_uploads(workspace_root, target_dir, files)
@@ -763,8 +869,8 @@ async def upload_files_to_dir(session_id: str, directory: str, files: Iterable[U
         raise map_exception(exc, surface="upload", session_id=session_id) from exc
 
 
-def clear_workspace(session_id: str) -> dict:
-    workspace_root = resolve_workspace_root(session_id)
+def clear_workspace(session_id: str, *, workspace_root: Path | None = None) -> dict:
+    workspace_root = _effective_workspace_root(session_id, workspace_root=workspace_root)
     if workspace_root.exists():
         shutil.rmtree(workspace_root)
     workspace_root.mkdir(parents=True, exist_ok=True)

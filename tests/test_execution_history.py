@@ -25,6 +25,10 @@ async def client(tmp_path: Path):
     object.__setattr__(settings, "jwt_secret", "x" * 48)
     object.__setattr__(settings, "jwt_issuer", "deepanalyze-test")
     object.__setattr__(settings, "workspace_base_dir", str(tmp_path / "workspace"))
+    project_home = tmp_path / "project_home"
+    project_home.mkdir()
+    object.__setattr__(settings, "project_root_dir", str(project_home))
+    object.__setattr__(settings, "shared_venv_dir", "")
 
     await reset_database_for_tests()
     await init_models()
@@ -71,6 +75,11 @@ async def test_execute_creates_step_script_and_command_history(client: AsyncClie
 
 
 def test_workspace_sandbox_env_strips_sensitive_variables_and_locks(tmp_path: Path):
+    project_home = tmp_path / "project_home"
+    project_home.mkdir()
+    object.__setattr__(settings, "project_root_dir", str(project_home))
+    object.__setattr__(settings, "shared_venv_dir", "")
+
     workspace_dir = tmp_path / "workspace-root"
     sandbox = resolve_workspace_sandbox(workspace_dir)
     python_path = resolve_workspace_python(workspace_dir)
@@ -78,6 +87,7 @@ def test_workspace_sandbox_env_strips_sensitive_variables_and_locks(tmp_path: Pa
     assert sandbox.meta_dir.exists()
     assert python_path.exists()
 
+    shared_venv_root = python_path.parent.parent
     child_env = build_sandbox_env(
         python_path,
         base_env={
@@ -87,7 +97,7 @@ def test_workspace_sandbox_env_strips_sensitive_variables_and_locks(tmp_path: Pa
             "TMP": str(tmp_path / "tmp"),
         },
     )
-    assert child_env["VIRTUAL_ENV"] == str(sandbox.env_path)
+    assert child_env["VIRTUAL_ENV"] == str(shared_venv_root)
     assert "OPENAI_API_KEY" not in child_env
     assert str(python_path.parent) in child_env["PATH"]
 

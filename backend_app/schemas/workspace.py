@@ -50,3 +50,8 @@ class SessionMetaResponse(BaseModel):
 
 class PipInstallRequest(BaseModel):
     packages: list[str] = Field(min_length=1)
+
+
+class AdoptLegacySessionRequest(BaseModel):
+    legacy_session_id: str = Field(min_length=1, max_length=128)
+    workspace_name: str = Field(default="", max_length=128)

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.workspace import Workspace
+from ..services.workspace_paths import owned_workspace_relpath
 from ..settings import settings
 
 
@@ -16,12 +18,8 @@ def slugify_workspace_name(name: str) -> str:
     return cleaned or "workspace"
 
 
-def build_workspace_root_relpath(user_id: str, workspace_id: str) -> str:
-    return Path(workspace_id)
-
-
 def build_workspace_env_relpath(root_relpath: str) -> str:
-    return Path(root_relpath) / ".sandbox" / "venv"
+    return (Path(root_relpath) / ".sandbox" / "venv").as_posix()
 
 
 async def list_workspaces_for_user(session: AsyncSession, user_id: str) -> list[Workspace]:
@@ -64,16 +62,16 @@ async def create_workspace(
     name: str,
     legacy_session_id: str | None = None,
 ) -> Workspace:
-    temp_id = Workspace.workspace_id.default.arg()  # type: ignore[attr-defined]
-    root_relpath = build_workspace_root_relpath(user_id, temp_id).as_posix()
+    workspace_id = str(uuid4())
+    root_relpath = owned_workspace_relpath(user_id, workspace_id)
     workspace = Workspace(
-        workspace_id=temp_id,
+        workspace_id=workspace_id,
         user_id=user_id,
         name=(name or "").strip() or "Workspace",
         slug=slugify_workspace_name(name),
         status="active",
         root_relpath=root_relpath,
-        sandbox_env_relpath=build_workspace_env_relpath(root_relpath).as_posix(),
+        sandbox_env_relpath=build_workspace_env_relpath(root_relpath),
         legacy_session_id=legacy_session_id,
     )
     session.add(workspace)
@@ -82,6 +80,7 @@ async def create_workspace(
     workspace_root = Path(settings.workspace_base_dir).resolve() / workspace.root_relpath
     workspace_root.mkdir(parents=True, exist_ok=True)
     (workspace_root / "generated").mkdir(parents=True, exist_ok=True)
+    (workspace_root / "files").mkdir(parents=True, exist_ok=True)
     return workspace
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -155,6 +156,39 @@ class Settings:
         "DEEPANALYZE_AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC",
         900,
     )
+    # Monorepo root (directory that contains `backend_app/`). Used for shared Python venv.
+    project_root_dir: str = field(
+        default_factory=lambda: (os.getenv("DEEPANALYZE_PROJECT_ROOT") or "").strip()
+    )
+    # Shared venv root (folder with pyvenv.cfg, containing bin/ or Scripts/). All workspaces use this interpreter.
+    shared_venv_dir: str = field(
+        default_factory=lambda: (os.getenv("DEEPANALYZE_SHARED_VENV") or "").strip()
+    )
+    # After ModuleNotFoundError, run pip install into the shared venv and retry (local execution only).
+    auto_pip_install_on_import_error: bool = field(
+        default_factory=lambda: _get_bool_env("DEEPANALYZE_AUTO_PIP_IMPORT", True)
+    )
+    auto_pip_install_max_rounds: int = field(
+        default_factory=lambda: _get_int_env("DEEPANALYZE_AUTO_PIP_MAX_ROUNDS", 3)
+    )
+
+    @property
+    def resolved_project_root(self) -> Path:
+        if self.project_root_dir:
+            return Path(self.project_root_dir).expanduser().resolve()
+        return Path(__file__).resolve().parent.parent
+
+    @property
+    def resolved_shared_venv_root(self) -> Path:
+        if self.shared_venv_dir:
+            return Path(self.shared_venv_dir).expanduser().resolve()
+        default = self.resolved_project_root / ".venv"
+        if default.exists():
+            return default
+        exe = Path(sys.executable).resolve()
+        if exe.parent.name in ("bin", "Scripts") and (exe.parent.parent / "pyvenv.cfg").exists():
+            return exe.parent.parent
+        return default
 
     # ---- Agent (migration scaffold; no business logic wired yet) ----
     agent_enabled: bool = _get_bool_env("DEEPANALYZE_AGENT_ENABLED", False)

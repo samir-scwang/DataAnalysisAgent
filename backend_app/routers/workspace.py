@@ -1,20 +1,68 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, File, Query, UploadFile
+from pathlib import Path
 
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..auth.dependencies import AuthenticatedPrincipal, optional_active_user
+from ..db import get_db_session
 from ..services import workspace as workspace_service
+from ..services.workspace_paths import resolve_workspace_dir_for_reads
 
 
 router = APIRouter()
 
 
 @router.get("/workspace/files")
-async def get_workspace_files(session_id: str = Query("default")):
+async def get_workspace_files(
+    session_id: str = Query("default"),
+    workspace_id: str | None = Query(None),
+    principal: AuthenticatedPrincipal | None = Depends(optional_active_user),
+    _db_session: AsyncSession = Depends(get_db_session),
+):
+    if workspace_id:
+        if principal is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Authorization required when workspace_id is set",
+            )
+        physical_root = Path(
+            resolve_workspace_dir_for_reads(session_id, workspace_id, principal.user_id)
+        )
+        return {
+            "files": workspace_service.list_workspace_files_at_root(
+                physical_root,
+                url_scope_id=session_id,
+                v1_workspace_id=workspace_id,
+            )
+        }
     return {"files": workspace_service.list_workspace_files(session_id)}
 
 
 @router.get("/workspace/tree")
-async def workspace_tree(session_id: str = Query("default")):
+async def workspace_tree(
+    session_id: str = Query("default"),
+    workspace_id: str | None = Query(None),
+    principal: AuthenticatedPrincipal | None = Depends(optional_active_user),
+    _db_session: AsyncSession = Depends(get_db_session),
+):
+    if workspace_id:
+        if principal is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Authorization required when workspace_id is set",
+            )
+        workspace_root = Path(
+            resolve_workspace_dir_for_reads(session_id, workspace_id, principal.user_id)
+        )
+        return workspace_service.build_tree(
+            workspace_root,
+            workspace_root,
+            session_id,
+            workspace_index_root=workspace_root,
+            v1_workspace_id=workspace_id,
+        )
     workspace_root = workspace_service.resolve_workspace_root(session_id)
     return workspace_service.build_tree(workspace_root, workspace_root, session_id)
 

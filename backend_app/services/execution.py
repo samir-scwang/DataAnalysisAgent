@@ -13,8 +13,20 @@ from .command_history import (
     persist_command_started_metadata,
 )
 from .docker_executor import ensure_execution_backend_ready, execute_python_in_docker
-from .sandbox_env import build_sandbox_env, resolve_workspace_python
-from .workspace import build_download_url, register_generated_paths, uniquify_path
+from .sandbox_env import (
+    build_sandbox_env,
+    is_safe_pip_package_token,
+    normalize_pip_package_name,
+    parse_missing_pip_module,
+    resolve_workspace_python,
+    run_pip_install,
+)
+from .workspace import (
+    build_download_url,
+    build_v1_workspace_download_url,
+    register_generated_paths,
+    uniquify_path,
+)
 from ..errors import AppError, map_exception
 from ..settings import IMAGE_EXTENSIONS, settings
 
@@ -56,7 +68,7 @@ def persist_step_script(
     script_path.write_text(code_str.rstrip() + "\n", encoding="utf-8")
 
     rel_path = script_path.relative_to(workspace_root).as_posix()
-    register_generated_paths(session_id, [rel_path])
+    register_generated_paths(str(workspace_root), [rel_path])
     append_workspace_command_event(
         workspace_dir,
         create_workspace_command_event(
@@ -101,7 +113,7 @@ def execute_code_safe(
     os.makedirs(exec_cwd, exist_ok=True)
     workspace_root = Path(exec_cwd).resolve()
     command_scope_id = workspace_id or session_id
-    step_script_path = persist_step_script(code_str, exec_cwd, command_scope_id)
+    step_script_path = persist_step_script(code_str, exec_cwd, session_id)
     rel_script_path = _relative_to_workspace(step_script_path, workspace_root)
     interpreter_path = ""
     command_text = ""
@@ -184,27 +196,64 @@ def execute_code_safe(
 
         child_env = build_sandbox_env(Path(interpreter_path))
 
-        completed = subprocess.run(
-            [interpreter_path, str(step_script_path)],
-            cwd=exec_cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            env=child_env,
-        )
+        max_subprocess_runs = 1
+        if settings.auto_pip_install_on_import_error and not settings.use_docker_execution:
+            max_subprocess_runs = 1 + max(0, settings.auto_pip_install_max_rounds)
+
+        extra_pip_log = ""
+        completed: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(max_subprocess_runs):
+            completed = subprocess.run(
+                [interpreter_path, str(step_script_path)],
+                cwd=exec_cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                env=child_env,
+            )
+            if completed.returncode == 0:
+                break
+            combined_err = (completed.stdout or "") + (completed.stderr or "")
+            if attempt >= max_subprocess_runs - 1:
+                break
+            missing = parse_missing_pip_module(combined_err)
+            if not missing or not is_safe_pip_package_token(missing):
+                break
+            pkg = normalize_pip_package_name(missing)
+            if not is_safe_pip_package_token(pkg):
+                break
+            try:
+                pip_res = run_pip_install(
+                    workspace_dir=exec_cwd,
+                    workspace_id=command_scope_id,
+                    packages=[pkg],
+                    session_id=session_id,
+                )
+            except AppError:
+                break
+            extra_pip_log += (
+                f"\n[auto-pip] pip install {pkg} (exit {pip_res.returncode})\n"
+                f"{pip_res.stdout or ''}{pip_res.stderr or ''}"
+            )
+            if pip_res.returncode != 0:
+                break
+
+        assert completed is not None
         stdout = completed.stdout or ""
         stderr = completed.stderr or ""
+        if extra_pip_log:
+            stdout = f"{extra_pip_log.strip()}\n{stdout}"
         append_workspace_command_event(
             exec_cwd,
-                create_workspace_command_event(
-                    event_type="command_finished",
-                    session_id=session_id,
-                    workspace_id=command_scope_id,
-                    user_id=user_id or "",
-                    command_text=command_text,
-                    command_kind="python",
+            create_workspace_command_event(
+                event_type="command_finished",
+                session_id=session_id,
+                workspace_id=command_scope_id,
+                user_id=user_id or "",
+                command_text=command_text,
+                command_kind="python",
                 cwd_relpath=".",
                 interpreter_path=interpreter_path,
                 status="completed" if completed.returncode == 0 else "failed",
@@ -213,8 +262,8 @@ def execute_code_safe(
                 stderr_excerpt=_excerpt(stderr),
                 generated_file_relpath=rel_script_path,
                 finished_at=datetime.now(timezone.utc).isoformat(),
-                ),
-            )
+            ),
+        )
         if user_id and workspace_id:
             persist_command_finished_metadata(
                 user_id=user_id,
@@ -321,7 +370,7 @@ def collect_artifact_paths(
     before_state: dict[Path, tuple[int, int]],
     after_state: dict[Path, tuple[int, int]],
     generated_dir: str,
-    session_id: str,
+    workspace_dir: str,
 ) -> list[Path]:
     generated_root = Path(generated_dir).resolve()
     generated_root.mkdir(parents=True, exist_ok=True)
@@ -361,7 +410,7 @@ def collect_artifact_paths(
             continue
 
     if generated_index_updates:
-        register_generated_paths(session_id, generated_index_updates)
+        register_generated_paths(str(workspace_root), generated_index_updates)
 
     return artifact_paths
 
@@ -369,7 +418,9 @@ def collect_artifact_paths(
 def build_file_block(
     artifact_paths: list[Path],
     workspace_dir: str,
-    session_id: str,
+    url_scope: str,
+    *,
+    v1_workspace_id: str | None = None,
 ) -> str:
     if not artifact_paths:
         return ""
@@ -382,7 +433,10 @@ def build_file_block(
         except Exception:
             rel_path = path.name
 
-        url = build_download_url(f"{session_id}/{rel_path}")
+        if v1_workspace_id:
+            url = build_v1_workspace_download_url(v1_workspace_id, rel_path, download=True)
+        else:
+            url = build_download_url(f"{url_scope}/{rel_path}")
         name = path.name
         lines.append(f"- [{name}]({url})")
         if path.suffix.lower() in IMAGE_EXTENSIONS:
