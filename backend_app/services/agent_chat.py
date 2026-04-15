@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import HTTPException, Request
 
 from ..agent.factory import create_chat_agent
+from ..agent.streaming import iter_agent_stream_v2_events, iter_legacy_text_deltas
 from ..auth.exceptions import AuthAPIError
 from ..db import get_session_factory
 from ..repositories.users import get_user_by_user_id
@@ -151,10 +152,13 @@ def agent_stream(
         conversation = conversation[1:]
 
     agent = create_chat_agent(runtime_context)
-    result = agent.invoke(
-        {"messages": conversation},
+    events = iter_agent_stream_v2_events(
+        agent,
+        input={"messages": conversation},
         config=runtime_context.to_langgraph_config(),
+        subgraphs=True,
     )
-    normalized = _normalize_agent_output(_extract_text_from_agent_result(result))
-    if normalized:
-        yield normalized
+    # Legacy downgrade path: only text deltas are yielded to the existing frontend.
+    # The full `events` stream is still available to future richer UI plumbing.
+    for delta in iter_legacy_text_deltas(events):
+        yield delta
