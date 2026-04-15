@@ -95,7 +95,8 @@ def create_chat_agent(
       `.thread_id` and `.workspace_root`.
     - Keeps old multi-provider vocabulary unchanged.
     """
-    from deepagents import FilesystemBackend, create_deep_agent
+    from deepagents.backends import FilesystemBackend
+    from deepagents import create_deep_agent
     from langchain_core.tools import tool
     from langgraph.store.memory import InMemoryStore
 

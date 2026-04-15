@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
+import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.language_models.chat_models import LanguageModelInput
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import Runnable
+from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import MemorySaver
-import pytest
 
 from backend_app.agent.factory import create_chat_agent
 
@@ -42,6 +45,17 @@ class _StubChatModel(BaseChatModel):
         **kwargs: Any,  # noqa: ARG002
     ) -> ChatResult:
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content="pong"))])
+
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, Any] | type | Callable | BaseTool],
+        *,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, AIMessage]:
+        # The smoke test only needs a model object that accepts tool binding.
+        _ = (tools, tool_choice, kwargs)
+        return self
 
 
 def test_create_chat_agent_invoke_smoke(tmp_path: Path) -> None:
