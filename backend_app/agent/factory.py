@@ -8,7 +8,7 @@ from backend_app.settings import Settings, settings as global_settings
 
 from .backends import build_composite_backend
 from .checkpoints import CheckpointerHandle, build_checkpointer
-from .graph_config import GraphConfig
+from .graph_config import GraphConfig, build_filesystem_permissions, build_interrupt_on
 from .runtime_context import RuntimeContext
 from .streaming import StreamingConfig
 
@@ -100,7 +100,6 @@ def create_chat_agent(
     from deepagents import create_deep_agent
     from langchain_core.tools import tool
     from langgraph.store.memory import InMemoryStore
-
     runtime = getattr(ctx, "runtime", None)
     if runtime is None:
         raise TypeError("create_chat_agent(ctx) requires ctx.runtime")
@@ -114,7 +113,19 @@ def create_chat_agent(
         if all(hasattr(ctx, field) for field in ("user_id", "workspace_id", "thread_id", "workspace_root", "settings")):
             backend = build_composite_backend(ctx)
         else:
-            backend = FilesystemBackend(root_dir=str(workspace_root), virtual_mode=True)
+            # Keep the virtual path contract stable even for lightweight contexts:
+            # - /workspace/ always maps to the request workspace root
+            # - /memories/ exists (ephemeral) so permission boundaries are consistent
+            from deepagents.backends import CompositeBackend, StateBackend
+
+            backend = CompositeBackend(
+                default=StateBackend(),
+                routes={
+                    "/workspace/": FilesystemBackend(root_dir=str(workspace_root), virtual_mode=True),
+                    "/memories/": StateBackend(),
+                },
+                artifacts_root="/",
+            )
 
     if store is None:
         store = InMemoryStore()
@@ -148,7 +159,40 @@ def create_chat_agent(
         provider = str(getattr(runtime, "provider", "") or "")
         return f"thread_id={thread_id} provider={provider}"
 
-    extra_tools: list[Any] = [get_runtime_identity]
+    @tool
+    def delete_file(file_path: str) -> str:
+        """
+        Delete a file under /workspace/.
+
+        This is intentionally narrow: it refuses deletes outside the request
+        workspace root and refuses deleting likely-sensitive targets.
+        """
+        # Keep the tool contract aligned with Deep Agents: absolute virtual paths.
+        normalized = str(file_path or "").replace("\\", "/")
+        if not normalized.startswith("/workspace/"):
+            return "Error: delete_file only supports paths under /workspace/."
+        rel = normalized.removeprefix("/workspace/").lstrip("/")
+        if not rel:
+            return "Error: refusing to delete workspace root."
+
+        lower = rel.lower()
+        if lower.startswith(".git/") or lower == ".git":
+            return "Error: refusing to delete .git contents."
+        if lower.startswith(".env") or "/.env" in lower or lower.endswith((".pem", ".key")) or "id_rsa" in lower:
+            return "Error: refusing to delete sensitive files."
+
+        root = Path(workspace_root).resolve()
+        target = (root / rel).resolve()
+        if root not in target.parents and target != root:
+            return "Error: resolved path escapes workspace root."
+        if not target.exists():
+            return f"Error: file does not exist: {normalized}"
+        if target.is_dir():
+            return "Error: refusing to delete directories."
+        target.unlink()
+        return f"Deleted {normalized}"
+
+    extra_tools: list[Any] = [get_runtime_identity, delete_file]
     if tools:
         extra_tools.extend(list(tools))
 
@@ -161,5 +205,7 @@ def create_chat_agent(
         skills=skills,
         store=store,
         checkpointer=checkpointer,
+        interrupt_on=build_interrupt_on(),
+        permissions=build_filesystem_permissions(),
     )
 
