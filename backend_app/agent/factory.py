@@ -6,7 +6,8 @@ from typing import Any
 
 from backend_app.settings import Settings, settings as global_settings
 
-from .backends import CheckpointerHandle, build_checkpointer
+from .backends import build_composite_backend
+from .checkpoints import CheckpointerHandle, build_checkpointer
 from .graph_config import GraphConfig
 from .runtime_context import RuntimeContext
 from .streaming import StreamingConfig
@@ -110,7 +111,10 @@ def create_chat_agent(
         workspace_root = Path(active_settings.workspace_base_dir).resolve()
 
     if backend is None:
-        backend = FilesystemBackend(root_dir=str(workspace_root), virtual_mode=True)
+        if all(hasattr(ctx, field) for field in ("user_id", "workspace_id", "thread_id", "workspace_root", "settings")):
+            backend = build_composite_backend(ctx)
+        else:
+            backend = FilesystemBackend(root_dir=str(workspace_root), virtual_mode=True)
 
     if store is None:
         store = InMemoryStore()

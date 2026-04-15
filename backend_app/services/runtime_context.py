@@ -8,6 +8,7 @@ from typing import Any
 
 from ..models.session_meta import SessionMeta
 from ..models.workspace import Workspace
+from ..settings import settings as app_settings
 from .chat import ChatRuntimeConfig, build_chat_runtime_config
 from .workspace_access import resolve_workspace_root as resolve_db_workspace_root
 
@@ -50,6 +51,7 @@ class RuntimeContext:
     workspace_root: Path
     runtime: ChatRuntimeConfig
     thread_id: str
+    settings: Any
 
     @property
     def thread_tuple(self) -> tuple[str, str, str]:
@@ -80,5 +82,6 @@ def build_runtime_context(
         workspace_root=workspace_root,
         runtime=runtime,
         thread_id=thread_id,
+        settings=app_settings,
     )
 

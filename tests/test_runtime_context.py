@@ -56,4 +56,5 @@ def test_runtime_context_thread_id_aligns_with_session_workspace_user(tmp_path: 
     assert ctx.workspace_root.is_absolute()
     assert ctx.workspace_root.exists()
     assert ctx.workspace_root == (Path(settings.workspace_base_dir).resolve() / "u-123/demo").resolve()
+    assert ctx.settings is settings
 
